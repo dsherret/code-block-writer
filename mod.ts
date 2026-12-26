@@ -4,6 +4,7 @@ import { escapeForWithinString, getStringFromStrOrFunc } from "./utils/string_ut
 enum CommentChar {
   Line,
   Star,
+  StarJustOpened,
 }
 
 /**
@@ -87,6 +88,8 @@ export default class CodeBlockWriter {
   private _newLineOnNextWrite = false;
   /** @internal */
   private _currentCommentChar: CommentChar | undefined = undefined;
+  /** @internal */
+  private _lastCharWasCommentClose = false;
   /** @internal */
   private _stringCharStack: number[] = [];
   /** @internal */
@@ -475,6 +478,8 @@ export default class CodeBlockWriter {
         this.newLine();
         break;
       case CommentChar.Star:
+      case CommentChar.StarJustOpened:
+        this._newLineIfNewLineOnNextWrite();
         if (!this.isLastNewLine()) {
           this.spaceIfLastNot();
         }
@@ -759,7 +764,10 @@ export default class CodeBlockWriter {
   private _baseWriteNewline() {
     if (this._currentCommentChar === CommentChar.Line) {
       this._currentCommentChar = undefined;
+    } else if (this._currentCommentChar === CommentChar.StarJustOpened) {
+      this._currentCommentChar = CommentChar.Star;
     }
+    this._lastCharWasCommentClose = false;
 
     const lastStringCharOnStack = this._stringCharStack[this._stringCharStack.length - 1];
     if ((lastStringCharOnStack === CHARS.DOUBLE_QUOTE || lastStringCharOnStack === CHARS.SINGLE_QUOTE) && !this._isCharEscaped("", 0)) {
@@ -819,6 +827,10 @@ export default class CodeBlockWriter {
         continue;
       }
 
+      // safe across skipped non-handled chars because every consumer also checks pastChar === '/' (which is in isCharToHandle)
+      const wasCommentClose = this._lastCharWasCommentClose;
+      this._lastCharWasCommentClose = false;
+
       const pastChar = i === 0 ? this._getLastCharCodeWithOffset(0) : str.charCodeAt(i - 1);
       const pastPastChar = i === 0 ? this._getLastCharCodeWithOffset(1) : i === 1 ? this._getLastCharCodeWithOffset(0) : str.charCodeAt(i - 2);
 
@@ -829,19 +841,24 @@ export default class CodeBlockWriter {
         } else {
           continue;
         }
-      } else if (!this.isInString() && !this.isInComment() && isRegExStart(currentChar, pastChar, pastPastChar)) {
+      } else if (!this.isInString() && !this.isInComment() && !wasCommentClose && isRegExStart(currentChar, pastChar, pastPastChar)) {
         this._isInRegEx = true;
         continue;
       }
 
       // handle comments
       if (!this.isInString()) {
-        if (this._currentCommentChar == null && pastChar === CHARS.FORWARD_SLASH && currentChar === CHARS.FORWARD_SLASH) {
-          this._currentCommentChar = CommentChar.Line;
-        } else if (this._currentCommentChar == null && pastChar === CHARS.FORWARD_SLASH && currentChar === CHARS.ASTERISK) {
+        if (this._currentCommentChar === CommentChar.StarJustOpened) {
           this._currentCommentChar = CommentChar.Star;
+          continue;
+        } else if (this._currentCommentChar == null && !wasCommentClose && pastChar === CHARS.FORWARD_SLASH && currentChar === CHARS.FORWARD_SLASH) {
+          this._currentCommentChar = CommentChar.Line;
+        } else if (this._currentCommentChar == null && !wasCommentClose && pastChar === CHARS.FORWARD_SLASH && currentChar === CHARS.ASTERISK) {
+          this._currentCommentChar = CommentChar.StarJustOpened;
         } else if (this._currentCommentChar === CommentChar.Star && pastChar === CHARS.ASTERISK && currentChar === CHARS.FORWARD_SLASH) {
           this._currentCommentChar = undefined;
+          this._lastCharWasCommentClose = true;
+          continue;
         }
       }
       if (this.isInComment()) {

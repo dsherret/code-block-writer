@@ -822,6 +822,49 @@ test`;
         writer.writeLine("/* test").closeComment();
       });
     });
+
+    it("should not add a leading space when closing a star comment after a block or indent block", () => {
+      doTest("/* {\n    foo\n}\n*/", writer => {
+        writer.write("/*").block(() => {
+          writer.write("foo");
+        }).closeComment();
+      });
+
+      doTest("/* \n    foo\n*/", writer => {
+        writer.write("/* ").indent(() => {
+          writer.write("foo");
+        }).closeComment();
+      });
+    });
+
+    it("should close an immediately opened star comment and /*/ comment", () => {
+      doTest("/* */", writer => {
+        writer.write("/*").closeComment();
+        expect(writer.isInComment()).to.equal(false);
+      });
+
+      doTest("/*/ */", writer => {
+        writer.write("/*/").closeComment();
+        expect(writer.isInComment()).to.equal(false);
+      });
+    });
+
+    it("should write a single newline when closing a line comment after an indent block", () => {
+      doTest("    // foo\n", writer => {
+        writer.indent(() => {
+          writer.write("// foo");
+        }).closeComment();
+        expect(writer.isInComment()).to.equal(false);
+      });
+    });
+
+    it("should not add a newline after a block when not in a comment", () => {
+      doTest("{\n    foo\n}", writer => {
+        writer.block(() => {
+          writer.write("foo");
+        }).closeComment();
+      });
+    });
   });
 
   describe("#unsafeInsert()", () => {
@@ -1529,6 +1572,63 @@ describe("#isInComment", () => {
 
   it("should be in a comment for line comments", () => {
     doTest("// t\nt", [false, false, true, true, true, false, false]);
+  });
+
+  it("should not close a star comment on /*/", () => {
+    doTest("/*/", [false, false, true, true]);
+    doTest("/**/", [false, false, true, true, false]);
+    doTest("/*/*/", [false, false, true, true, true, false]);
+
+    const splitWriter = new CodeBlockWriter();
+    splitWriter.write("/*").write("/");
+    expect(splitWriter.isInComment()).to.equal(true);
+    splitWriter.write("*/");
+    expect(splitWriter.isInComment()).to.equal(false);
+
+    const splitSlashStar = new CodeBlockWriter();
+    splitSlashStar.write("/").write("*/");
+    expect(splitSlashStar.isInComment()).to.equal(true);
+
+    const singleWrite = new CodeBlockWriter();
+    singleWrite.write("/*/");
+    expect(singleWrite.isInComment()).to.equal(true);
+  });
+
+  it("should not treat adjacent block comments or trailing * as a new comment", () => {
+    doTest("/*a*//*b*/", [false, false, true, true, true, false, false, true, true, true, false]);
+    doTest("1 /*a*/* 2", [false, false, false, false, true, true, true, false, false, false, false]);
+    doTest("1 /*a*// 2", [false, false, false, false, true, true, true, false, false, false, false]);
+    doTest("/*a*///b", [false, false, true, true, true, false, false, true, true]);
+
+    const adjacent = new CodeBlockWriter();
+    adjacent.write("/* a *//* b */");
+    expect(adjacent.isInComment()).to.equal(false);
+    expect(adjacent.closeComment().toString()).to.equal("/* a *//* b */");
+
+    const adjacentSplit = new CodeBlockWriter();
+    adjacentSplit.write("/* a */").write("/* b */");
+    expect(adjacentSplit.isInComment()).to.equal(false);
+
+    const adjacentMidSplit = new CodeBlockWriter();
+    adjacentMidSplit.write("/* a *").write("//* b */");
+    expect(adjacentMidSplit.isInComment()).to.equal(false);
+
+    const mult = new CodeBlockWriter();
+    mult.write("1 /* a */* 2");
+    expect(mult.isInComment()).to.equal(false);
+    expect(mult.closeComment().toString()).to.equal("1 /* a */* 2");
+
+    const multSplit = new CodeBlockWriter();
+    multSplit.write("1 /* a */").write("* 2");
+    expect(multSplit.isInComment()).to.equal(false);
+
+    const div = new CodeBlockWriter();
+    div.write("1 /* a *// 2");
+    expect(div.isInComment()).to.equal(false);
+
+    const spacedLineComment = new CodeBlockWriter();
+    spacedLineComment.write("/* a */ // b");
+    expect(spacedLineComment.isInComment()).to.equal(true);
   });
 });
 
