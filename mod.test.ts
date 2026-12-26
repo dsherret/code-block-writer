@@ -1956,6 +1956,14 @@ describe("#isInString", () => {
     expect(jsxInTemplate.isInString()).to.equal(false);
   });
 
+  it("should not treat a keyword suffix of a non-ascii identifier as a keyword", () => {
+    expect(new CodeBlockWriter().write("const x = éof / 2 + 'px").isInString()).to.equal(true);
+    expect(new CodeBlockWriter().write("const x = Δin / 2 + 'px").isInString()).to.equal(true);
+    expect(new CodeBlockWriter().write("const x = 𝑥do / 2 + 'px").isInString()).to.equal(true);
+    expect(new CodeBlockWriter().write("const x = é\u200Cnew / 2 + 'px").isInString()).to.equal(true);
+    expect(new CodeBlockWriter().write("const x = typeof /'a/;").isInString()).to.equal(false);
+  });
+
   it("should handle split writes around regex start and keywords", () => {
     const splitKeyword = new CodeBlockWriter();
     splitKeyword.write("ret").write("urn /a'b/;");

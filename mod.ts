@@ -1262,12 +1262,15 @@ const REGEX_PRECEDING_KEYWORDS = new Set<string>([
   "else",
 ]);
 
+const NON_ASCII_IDENTIFIER_CHAR_REGEX = /[\p{ID_Continue}\u200C\u200D\uD800-\uDFFF]/u;
+
 function isIdentifierChar(charCode: number) {
   return (charCode >= 97 && charCode <= 122)
     || (charCode >= 65 && charCode <= 90)
     || (charCode >= 48 && charCode <= 57)
     || charCode === 95
-    || charCode === 36;
+    || charCode === 36
+    || (charCode > 127 && NON_ASCII_IDENTIFIER_CHAR_REGEX.test(String.fromCharCode(charCode)));
 }
 
 function getIndentationText(useTabs: boolean, numberSpaces: number) {
