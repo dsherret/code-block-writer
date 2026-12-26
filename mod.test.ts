@@ -2364,3 +2364,334 @@ describe("#getOptions", () => {
     });
   });
 });
+
+describe("chunk boundaries and optimization edge cases", () => {
+  it("should preserve toString, endsWith, iterateLastChars, and _getLastCharCodeWithOffset across chunk boundaries", () => {
+    const writer = new CodeBlockWriter();
+    const blockA = "a".repeat(4090);
+    const blockB = "1234567890";
+    const blockC = "b".repeat(4100);
+    const tail = "xyz";
+    writer.write(blockA).write(blockB).write(blockC).write(tail);
+
+    const expected = blockA + blockB + blockC + tail;
+    expect(writer.getLength()).to.equal(expected.length);
+    expect(writer.endsWith("z")).to.equal(true);
+    expect(writer.endsWith("y")).to.equal(false);
+    expect(writer.endsWith(tail)).to.equal(true);
+    expect(writer.endsWith("bbb" + tail)).to.equal(true);
+    expect(writer.endsWith("a" + blockB + blockC + tail)).to.equal(true);
+    expect(writer.endsWith("x" + blockB + blockC + tail)).to.equal(false);
+    expect(writer.endsWith("0".repeat(expected.length + 1))).to.equal(false);
+
+    expect(writer._getLastCharCodeWithOffset(0)).to.equal("z".charCodeAt(0));
+    expect(writer._getLastCharCodeWithOffset(tail.length)).to.equal("b".charCodeAt(0));
+    expect(writer._getLastCharCodeWithOffset(tail.length + blockC.length)).to.equal("0".charCodeAt(0));
+    expect(writer._getLastCharCodeWithOffset(expected.length - 1)).to.equal("a".charCodeAt(0));
+    expect(writer._getLastCharCodeWithOffset(expected.length)).to.equal(undefined);
+
+    const visited: [string, number][] = [];
+    writer.iterateLastChars((ch, idx) => {
+      visited.push([ch, idx]);
+      if (visited.length === 5) {
+        return true;
+      }
+    });
+    expect(visited).to.deep.equal([
+      ["z", expected.length - 1],
+      ["y", expected.length - 2],
+      ["x", expected.length - 3],
+      ["b", expected.length - 4],
+      ["b", expected.length - 5],
+    ]);
+
+    expect(writer.toString()).to.equal(expected);
+    // calling toString twice and writing again after toString
+    expect(writer.toString()).to.equal(expected);
+    writer.write("!");
+    expect(writer.endsWith("xyz!")).to.equal(true);
+    expect(writer.toString()).to.equal(expected + "!");
+  });
+
+  it("should handle endsWith for medium unchunked buffers (> 256 chars) and small buffers", () => {
+    const small = new CodeBlockWriter();
+    small.write("hello world");
+    expect(small.endsWith("world")).to.equal(true);
+    expect(small.endsWith("worle")).to.equal(false);
+
+    const medium = new CodeBlockWriter();
+    medium.write("a".repeat(300) + "suffix");
+    expect(medium.endsWith("suffix")).to.equal(true);
+    expect(medium.endsWith("aaasuffix")).to.equal(true);
+    expect(medium.endsWith("bsuffix")).to.equal(false);
+    medium.write("2");
+    expect(medium.endsWith("suffix2")).to.equal(true);
+  });
+
+  it("should track isLastBlankLine across chunk boundaries, carriage returns, and unsafeInsert", () => {
+    const acrossChunk = new CodeBlockWriter();
+    acrossChunk.write("a".repeat(4095)).newLine();
+    expect(acrossChunk.isLastNewLine()).to.equal(true);
+    expect(acrossChunk.isLastBlankLine()).to.equal(false);
+    acrossChunk.newLine();
+    expect(acrossChunk.isLastBlankLine()).to.equal(true);
+
+    const trailingCr = new CodeBlockWriter();
+    trailingCr.write("\n\n").write("\r");
+    expect(trailingCr.isLastBlankLine()).to.equal(true);
+    trailingCr.write("\r\r");
+    expect(trailingCr.isLastBlankLine()).to.equal(true);
+    trailingCr.write("a\r");
+    expect(trailingCr.isLastBlankLine()).to.equal(false);
+
+    const insertBeforeNewLine = new CodeBlockWriter();
+    insertBeforeNewLine.write("\n").unsafeInsert(0, "\n");
+    expect(insertBeforeNewLine.isLastBlankLine()).to.equal(true);
+
+    const insertBreaksBlankLine = new CodeBlockWriter();
+    insertBreaksBlankLine.write("\n\n").unsafeInsert(1, "a");
+    expect(insertBreaksBlankLine.isLastBlankLine()).to.equal(false);
+
+    const insertBeforeCr = new CodeBlockWriter();
+    insertBeforeCr.write("\r").unsafeInsert(0, "\n\n");
+    expect(insertBeforeCr.isLastBlankLine()).to.equal(true);
+
+    const insertAcrossChunks = new CodeBlockWriter();
+    const part1 = "a".repeat(4096);
+    const part2 = "b".repeat(4096);
+    insertAcrossChunks.write(part1).write(part2);
+    insertAcrossChunks.unsafeInsert(0, "START:");
+    insertAcrossChunks.unsafeInsert(6 + 4096, ":MID:");
+    insertAcrossChunks.unsafeInsert(insertAcrossChunks.getLength(), ":END");
+    expect(insertAcrossChunks.toString()).to.equal("START:" + part1 + ":MID:" + part2 + ":END");
+  });
+
+  it("should track escaped quotes and template spans across chunk boundaries", () => {
+    const escapedQuote = new CodeBlockWriter();
+    escapedQuote.write(`"` + "a".repeat(4094) + `\\`).write(`\\"`);
+    expect(escapedQuote.isInString()).to.equal(false);
+
+    const stillInString = new CodeBlockWriter();
+    stillInString.write(`"` + "a".repeat(4095) + `\\`).write(`"`);
+    expect(stillInString.isInString()).to.equal(true);
+
+    const escapedSpan = new CodeBlockWriter();
+    escapedSpan.write("`" + "a".repeat(4094) + "\\$").write("{");
+    expect(escapedSpan.isInString()).to.equal(true);
+
+    const unescapedSpan = new CodeBlockWriter();
+    unescapedSpan.write("`" + "a".repeat(4093) + "\\\\$").write("{");
+    expect(unescapedSpan.isInString()).to.equal(false);
+
+    // three-segment traversal across str -> _currentText -> _texts
+    const threeSegmentQuote = new CodeBlockWriter();
+    threeSegmentQuote.write(`"` + "a".repeat(4094) + `\\`).write(`\\`).write(`"`);
+    expect(threeSegmentQuote.isInString()).to.equal(false);
+
+    // skip === _currentText.length (1) traversing into _texts
+    const skipCurrentTextSpan = new CodeBlockWriter();
+    skipCurrentTextSpan.write("`" + "a".repeat(4094) + "\\").write("$").write("{");
+    expect(skipCurrentTextSpan.isInString()).to.equal(true);
+  });
+
+  it("should handle block comments and regexes across split writes and chunk boundaries", () => {
+    const splitStarSlash = new CodeBlockWriter();
+    splitStarSlash.write("/*").write("/");
+    expect(splitStarSlash.isInComment()).to.equal(true);
+
+    const splitStarStarSlash = new CodeBlockWriter();
+    splitStarStarSlash.write("/*").write("*").write("/");
+    expect(splitStarStarSlash.isInComment()).to.equal(false);
+
+    const commentCloseAcrossChunk = new CodeBlockWriter();
+    commentCloseAcrossChunk.write("/*" + "a".repeat(4093) + "*").write("/");
+    expect(commentCloseAcrossChunk.isInComment()).to.equal(false);
+
+    const regexKeywordAcrossChunk = new CodeBlockWriter();
+    regexKeywordAcrossChunk.write(" ".repeat(4090) + "return").write(" /'a/");
+    expect(regexKeywordAcrossChunk.isInString()).to.equal(false);
+
+    const escapedRegexSlashAcrossChunk = new CodeBlockWriter();
+    escapedRegexSlashAcrossChunk.write("const r = /" + "a".repeat(4084) + "\\").write("/'b");
+    expect(escapedRegexSlashAcrossChunk.isInString()).to.equal(false);
+  });
+
+  it("should handle quote() fast paths, multiline strings, hangingIndent, and trailing backslashes", () => {
+    const firstLine = new CodeBlockWriter();
+    firstLine.block(() => {
+      firstLine.quote("single \"line\"");
+      expect(firstLine.isOnFirstLineOfBlock()).to.equal(true);
+      firstLine.quote("multi\nline");
+      expect(firstLine.isOnFirstLineOfBlock()).to.equal(false);
+    });
+
+    const crlfQuote = new CodeBlockWriter({ newLine: "\r\n" });
+    crlfQuote.block(() => {
+      crlfQuote.quote("a\nb\r\nc");
+    });
+    expect(crlfQuote.toString()).to.equal("{\r\n    \"a\\n\\\r\nb\\r\\n\\\r\nc\"\r\n}");
+
+    const hangingLf = new CodeBlockWriter();
+    hangingLf.hangingIndent(() => {
+      hangingLf.quote("a\nb").newLine().write("c");
+    });
+    expect(hangingLf.toString()).to.equal("\"a\\n\\\nb\"\n    c");
+
+    const savedStateLf = new CodeBlockWriter();
+    savedStateLf.queueIndentationLevel(1);
+    savedStateLf.withIndentationLevel(0, () => {
+      savedStateLf.quote("a\nb");
+    });
+    expect(savedStateLf.getIndentationLevel()).to.equal(1);
+    expect(savedStateLf.toString()).to.equal("\"a\\n\\\nb\"");
+
+    const quoteInComment = new CodeBlockWriter();
+    quoteInComment.write("// ").quote("a\nb");
+    expect(quoteInComment.isInComment()).to.equal(false);
+    // the opening quote is inside the line comment, so the closing quote on line 2 opens a string
+    expect(quoteInComment.isInString()).to.equal(true);
+    expect(quoteInComment.toString()).to.equal("// \"a\\n\\\nb\"");
+
+    const quoteAfterPendingSlash = new CodeBlockWriter();
+    quoteAfterPendingSlash.write("const r = /").quote("a");
+    expect(quoteAfterPendingSlash.isInString()).to.equal(false);
+    quoteAfterPendingSlash.write("'");
+    expect(quoteAfterPendingSlash.isInString()).to.equal(false);
+    quoteAfterPendingSlash.write("/'");
+    expect(quoteAfterPendingSlash.isInString()).to.equal(true);
+
+    const hangingCrlf = new CodeBlockWriter({ newLine: "\r\n" });
+    hangingCrlf.hangingIndent(() => {
+      hangingCrlf.quote("a\nb").newLine().write("c");
+    });
+    expect(hangingCrlf.toString()).to.equal("\"a\\n\\\r\nb\"\r\n    c");
+
+    const afterBackslash = new CodeBlockWriter();
+    afterBackslash.write("\\").quote("hello");
+    expect(afterBackslash.isInString()).to.equal(true);
+    expect(afterBackslash.toString()).to.equal(`\\"hello"`);
+
+    const inTemplateSpan = new CodeBlockWriter();
+    inTemplateSpan.write("`${").quote("hi").write("}`");
+    expect(inTemplateSpan.isInString()).to.equal(false);
+    expect(inTemplateSpan.toString()).to.equal("`${\"hi\"}`");
+
+    const emptyQuoteIndented = new CodeBlockWriter();
+    emptyQuoteIndented.block(() => {
+      emptyQuoteIndented.quote("");
+    });
+    expect(emptyQuoteIndented.toString()).to.equal(`{\n    ""\n}`);
+  });
+
+  it("should update state when space, tab, or indent follows a pending slash or /*", () => {
+    const regexSpace = new CodeBlockWriter();
+    regexSpace.write("const r = /").space().write("'a/");
+    expect(regexSpace.isInString()).to.equal(false);
+
+    const regexTab = new CodeBlockWriter();
+    regexTab.write("const r = /").tab().write("'a/");
+    expect(regexTab.isInString()).to.equal(false);
+
+    const regexIndent = new CodeBlockWriter();
+    regexIndent.write("const r = /").indent(1).write("'a/");
+    expect(regexIndent.isInString()).to.equal(false);
+
+    const starSpace = new CodeBlockWriter();
+    starSpace.write("/*").space().write("/");
+    expect(starSpace.isInComment()).to.equal(true);
+    starSpace.write("*/");
+    expect(starSpace.isInComment()).to.equal(false);
+  });
+
+  it("should handle long top-level lines (>= 32 chars), deep indentation, and custom indent widths", () => {
+    const longPlain = new CodeBlockWriter();
+    longPlain.writeLine("const someVeryLongIdentifierName = computeSomething(alpha, beta, gamma);");
+    expect(longPlain.isInString()).to.equal(false);
+    expect(longPlain.isInComment()).to.equal(false);
+
+    const longWithOpenString = new CodeBlockWriter();
+    longWithOpenString.write("const someVeryLongIdentifierName = computeSomething() + \"open");
+    expect(longWithOpenString.isInString()).to.equal(true);
+
+    const longWithComment = new CodeBlockWriter();
+    longWithComment.write("const someVeryLongIdentifierName = computeSomething(); // 'not a string");
+    expect(longWithComment.isInComment()).to.equal(true);
+    expect(longWithComment.isInString()).to.equal(false);
+
+    const longWithRegex = new CodeBlockWriter();
+    longWithRegex.write("const someVeryLongIdentifierName = /'not a string/;");
+    expect(longWithRegex.isInString()).to.equal(false);
+
+    const deepIndent = new CodeBlockWriter();
+    deepIndent.setIndentationLevel(35).write("x");
+    expect(deepIndent.toString()).to.equal(" ".repeat(35 * 4) + "x");
+
+    const customWidth = new CodeBlockWriter({ indentNumberOfSpaces: 3 });
+    customWidth.setIndentationLevel(2).write("x");
+    expect(customWidth.toString()).to.equal("      x");
+  });
+
+  it("should restore indentation state if hangingIndent, hangingIndentUnlessBlock, or withIndentationLevel throws", () => {
+    const w1 = new CodeBlockWriter();
+    w1.setIndentationLevel(1);
+    expect(() =>
+      w1.hangingIndent(() => {
+        w1.writeLine("a");
+        throw new Error("boom");
+      })
+    ).to.throw("boom");
+    expect(w1.getIndentationLevel()).to.equal(1);
+
+    const w2 = new CodeBlockWriter();
+    w2.setIndentationLevel(1);
+    expect(() =>
+      w2.hangingIndentUnlessBlock(() => {
+        w2.writeLine("a");
+        throw new Error("boom");
+      })
+    ).to.throw("boom");
+    expect(w2.getIndentationLevel()).to.equal(1);
+
+    const w3 = new CodeBlockWriter();
+    w3.setIndentationLevel(1);
+    expect(() =>
+      w3.withIndentationLevel(3, () => {
+        w3.queueIndentationLevel(5);
+        throw new Error("boom");
+      })
+    ).to.throw("boom");
+    expect(w3.getIndentationLevel()).to.equal(1);
+    w3.newLine().write("after");
+    expect(w3.toString()).to.equal("\n    after");
+
+    const crBeforeBlock = new CodeBlockWriter();
+    crBeforeBlock.hangingIndentUnlessBlock(() => {
+      crBeforeBlock.write("{\r").newLine().write("a");
+    });
+    expect(crBeforeBlock.toString()).to.equal("{\r\na");
+
+    const nestedHanging = new CodeBlockWriter();
+    nestedHanging.setIndentationLevel(1);
+    nestedHanging.hangingIndent(() => {
+      nestedHanging.write("outer");
+      nestedHanging.hangingIndent(() => {
+        nestedHanging.write(" inner\nline2");
+      });
+      nestedHanging.newLine().write("line3");
+    });
+    expect(nestedHanging.getIndentationLevel()).to.equal(1);
+    expect(nestedHanging.toString()).to.equal("    outer inner\n        line2\n        line3");
+  });
+
+  it("should handle carriage-return combinations and empty writeLine at nonzero indentation", () => {
+    const crCombinations = new CodeBlockWriter();
+    crCombinations.block(() => {
+      crCombinations.write("a\r\r\nb\n\r\nc\rd");
+    });
+    expect(crCombinations.toString()).to.equal("{\n    a\r\n    b\n\n    c\rd\n}");
+
+    const emptyWriteLine = new CodeBlockWriter();
+    emptyWriteLine.setIndentationLevel(1).writeLine("");
+    expect(emptyWriteLine.toString()).to.equal("    \n");
+  });
+});
