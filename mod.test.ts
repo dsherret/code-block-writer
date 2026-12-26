@@ -1465,6 +1465,127 @@ describe("#isInString", () => {
     doTest("/`/'t'", [false, false, false, false, true, true, false]);
   });
 
+  it("should handle regexes starting with non-special characters", () => {
+    doTest("/a'test/", [false, false, false, false, false, false, false, false, false]);
+    expect(new CodeBlockWriter().write("const r = /a'test/;").isInString()).to.equal(false);
+    expect(new CodeBlockWriter().write("return /a'test/;").isInString()).to.equal(false);
+    expect(new CodeBlockWriter().write("export default /'a/;").isInString()).to.equal(false);
+    expect(new CodeBlockWriter().write("export default /a'b/;").isInString()).to.equal(false);
+    expect(new CodeBlockWriter().write("const fn = () => /a'test/;").isInString()).to.equal(false);
+    expect(new CodeBlockWriter().write("const x = !/a'test/.test(s);").isInString()).to.equal(false);
+    expect(new CodeBlockWriter().write("const r = />'/;").isInString()).to.equal(false);
+    expect(new CodeBlockWriter().write("const r = />'/; const s = 'hi").isInString()).to.equal(true);
+    expect(new CodeBlockWriter().write("/\\/'a/").isInString()).to.equal(false);
+    expect(new CodeBlockWriter().write("/\\\\/'a").isInString()).to.equal(true);
+    expect(new CodeBlockWriter().write("`${/}/").isInString()).to.equal(false);
+    expect(new CodeBlockWriter().write("`${/}/}").isInString()).to.equal(true);
+    expect(new CodeBlockWriter().write("`${/`/").isInString()).to.equal(false);
+    expect(new CodeBlockWriter().write("`${/`/}").isInString()).to.equal(true);
+    expect(new CodeBlockWriter().write("`${a / 2}").isInString()).to.equal(true);
+
+    const writer = new CodeBlockWriter();
+    writer.block(() => {
+      writer.writeLine("const r = /a`test/;");
+      writer.writeLine("const x = 1;");
+    });
+    expect(writer.toString()).to.equal("{\n    const r = /a`test/;\n    const x = 1;\n}");
+  });
+
+  it("should exit regex state before flags, trailing characters, and newlines", () => {
+    expect(new CodeBlockWriter().write("const r = /'a/g; const s = 'hi").isInString()).to.equal(true);
+    expect(new CodeBlockWriter().write("const r = /'a/g;\nconst s = 'hi").isInString()).to.equal(true);
+    expect(new CodeBlockWriter().write("const r = /'a\nconst s = 'hi").isInString()).to.equal(true);
+    expect(new CodeBlockWriter().write("const r = /[a\nconst r2 = /'b/; const s = 'hi").isInString()).to.equal(true);
+
+    const pendingSlashResetStar = new CodeBlockWriter();
+    pendingSlashResetStar.write("a /").newLine().write("* b");
+    expect(pendingSlashResetStar.isInComment()).to.equal(false);
+
+    const pendingSlashResetLine = new CodeBlockWriter();
+    pendingSlashResetLine.write("a /").newLine().write("/'a/;");
+    expect(pendingSlashResetLine.isInComment()).to.equal(false);
+    expect(pendingSlashResetLine.isInString()).to.equal(false);
+
+    const writer = new CodeBlockWriter();
+    writer.block(() => {
+      writer.writeLine("const re = /\\r?\\n/;");
+      writer.writeLine("const s = `hello\nworld`;");
+    });
+    expect(writer.toString()).to.equal("{\n    const re = /\\r?\\n/;\n    const s = `hello\nworld`;\n}");
+  });
+
+  it("should handle slashes inside regex character classes", () => {
+    expect(new CodeBlockWriter().write("const r = /[/]'/;").isInString()).to.equal(false);
+    expect(new CodeBlockWriter().write("const r = /[a/b]'/; const s = 'hi").isInString()).to.equal(true);
+    expect(new CodeBlockWriter().write("const r = /[\\]]'/; const s = 'hi").isInString()).to.equal(true);
+    expect(new CodeBlockWriter().write("const r = /[\\\\]/; const s = 'hi").isInString()).to.equal(true);
+    expect(new CodeBlockWriter().write("const r = /\\[a/; const s = 'hi").isInString()).to.equal(true);
+    expect(new CodeBlockWriter().write("const r = /").write("[/]'/;").isInString()).to.equal(false);
+    expect(new CodeBlockWriter().write("const r = /\\").write("[a/; const s = 'hi").isInString()).to.equal(true);
+  });
+
+  it("should handle comments immediately following a regex", () => {
+    const closedBlock = new CodeBlockWriter();
+    closedBlock.write("/'a//* b */");
+    expect(closedBlock.isInComment()).to.equal(false);
+    expect(closedBlock.isInString()).to.equal(false);
+
+    const openBlock = new CodeBlockWriter();
+    openBlock.write("/'a//* 'b");
+    expect(openBlock.isInComment()).to.equal(true);
+    expect(openBlock.isInString()).to.equal(false);
+
+    const adjacentLine = new CodeBlockWriter();
+    adjacentLine.write("/'a/// comment");
+    expect(adjacentLine.isInComment()).to.equal(true);
+
+    const lineComment = new CodeBlockWriter();
+    lineComment.write("const r = /a/g // comment");
+    expect(lineComment.isInComment()).to.equal(true);
+  });
+
+  it("should not misclassify division, non-null assertions, or JSX as a regex", () => {
+    expect(new CodeBlockWriter().write("const x = a / b; const s = 'hi").isInString()).to.equal(true);
+    expect(new CodeBlockWriter().write("const x = (a + b) / 2 + 'px").isInString()).to.equal(true);
+    expect(new CodeBlockWriter().write("const x = arr[0] / 2 + 'px").isInString()).to.equal(true);
+    expect(new CodeBlockWriter().write("const x = a! / 2 + 'px").isInString()).to.equal(true);
+    expect(new CodeBlockWriter().write("const x = foo()! / 2 + 'px").isInString()).to.equal(true);
+    expect(new CodeBlockWriter().write("const x = arr[0]! / 2 + 'px").isInString()).to.equal(true);
+    expect(new CodeBlockWriter().write("const x = a++ / 2 + 'px").isInString()).to.equal(true);
+    expect(new CodeBlockWriter().write("const x = a-- / 2 + 'px").isInString()).to.equal(true);
+    expect(new CodeBlockWriter().write("const x = this.return / 2 + 'px").isInString()).to.equal(true);
+    expect(new CodeBlockWriter().write("const x = this.#return / 2 + 'px").isInString()).to.equal(true);
+    expect(new CodeBlockWriter().write("const x = obj?.return / 2 + 'px").isInString()).to.equal(true);
+    expect(new CodeBlockWriter().write("const x = a /= 2; const s = 'hi").isInString()).to.equal(true);
+    expect(new CodeBlockWriter().write("const el = <div>hi</div>; const s = 'hi").isInString()).to.equal(true);
+    expect(new CodeBlockWriter().write("const el = <Comp a={1} />; const s = 'hi").isInString()).to.equal(true);
+    expect(new CodeBlockWriter().write("const el = <Comp\n  a={1}\n/> || 'hi").isInString()).to.equal(true);
+    expect(new CodeBlockWriter().write("const el = <Fade in /> || 'hi").isInString()).to.equal(true);
+    const jsxInTemplate = new CodeBlockWriter();
+    jsxInTemplate.write("`${<Comp\n  a={1}\n/>}");
+    expect(jsxInTemplate.isInString()).to.equal(true);
+    jsxInTemplate.write("`");
+    expect(jsxInTemplate.isInString()).to.equal(false);
+  });
+
+  it("should handle split writes around regex start and keywords", () => {
+    const splitKeyword = new CodeBlockWriter();
+    splitKeyword.write("ret").write("urn /a'b/;");
+    expect(splitKeyword.isInString()).to.equal(false);
+
+    const splitProp = new CodeBlockWriter();
+    splitProp.write("this.").write("return / 2 + 'hi");
+    expect(splitProp.isInString()).to.equal(true);
+
+    const splitArrow = new CodeBlockWriter();
+    splitArrow.write("=").write("> /a'b/;");
+    expect(splitArrow.isInString()).to.equal(false);
+
+    const splitSlash = new CodeBlockWriter();
+    splitSlash.write("const r = /").write("a'b/;");
+    expect(splitSlash.isInString()).to.equal(false);
+  });
+
   it("should handle escaped single quotes", () => {
     doTest(`'\\''`, [false, true, true, true, false]);
   });
