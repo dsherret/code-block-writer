@@ -90,6 +90,10 @@ export default class CodeBlockWriter {
   /** @internal */
   private _queuedOnlyIfNotBlock: true | undefined;
   /** @internal */
+  private _skipDequeueOnDeferredNewLine = false;
+  /** @internal */
+  private _savedIndentationStates: IndentationLevelState[] = [];
+  /** @internal */
   private _length = 0;
   /** @internal */
   private _newLineOnNextWrite = false;
@@ -147,8 +151,11 @@ export default class CodeBlockWriter {
   /** @internal */
   queueIndentationLevel(countOrText: string | number): this;
   queueIndentationLevel(countOrText: string | number) {
-    this._queuedIndentation = this._getIndentationLevelFromArg(countOrText);
+    const indentationLevel = this._getIndentationLevelFromArg(countOrText);
+    this._applyQueuedIndentationForPendingDeferredNewLine();
+    this._queuedIndentation = indentationLevel;
     this._queuedOnlyIfNotBlock = undefined;
+    this._skipDequeueOnDeferredNewLine = this._newLineOnNextWrite;
     return this;
   }
 
@@ -157,7 +164,10 @@ export default class CodeBlockWriter {
    * @param action - Action to perform with hanging indentation.
    */
   hangingIndent(action: () => void): this {
-    return this._withResetIndentation(() => this.queueIndentationLevel(this.getIndentationLevel() + 1), action);
+    return this._withResetIndentation(() => {
+      this._applyQueuedIndentationForPendingDeferredNewLine();
+      this.queueIndentationLevel(this.getIndentationLevel() + 1);
+    }, action);
   }
 
   /**
@@ -166,6 +176,7 @@ export default class CodeBlockWriter {
    */
   hangingIndentUnlessBlock(action: () => void): this {
     return this._withResetIndentation(() => {
+      this._applyQueuedIndentationForPendingDeferredNewLine();
       this.queueIndentationLevel(this.getIndentationLevel() + 1);
       this._queuedOnlyIfNotBlock = true;
     }, action);
@@ -185,6 +196,9 @@ export default class CodeBlockWriter {
   setIndentationLevel(countOrText: string | number): this;
   setIndentationLevel(countOrText: string | number) {
     this._currentIndentation = this._getIndentationLevelFromArg(countOrText);
+    this._queuedIndentation = undefined;
+    this._queuedOnlyIfNotBlock = undefined;
+    this._skipDequeueOnDeferredNewLine = false;
     return this;
   }
 
@@ -211,9 +225,16 @@ export default class CodeBlockWriter {
   private _withResetIndentation(setStateAction: () => void, writeAction: () => void) {
     const previousState = this._getIndentationState();
     setStateAction();
+    const trackSavedState = previousState.queued != null;
+    if (trackSavedState) {
+      this._savedIndentationStates.push(previousState);
+    }
     try {
       writeAction();
     } finally {
+      if (trackSavedState) {
+        this._savedIndentationStates.pop();
+      }
       this._setIndentationState(previousState);
     }
     return this;
@@ -770,7 +791,7 @@ export default class CodeBlockWriter {
   }
 
   /** @internal */
-  private _baseWriteNewline() {
+  private _baseWriteNewline(isDeferredNewLine = false) {
     if (this._currentCommentChar === CommentChar.Line) {
       this._currentCommentChar = undefined;
     } else if (this._currentCommentChar === CommentChar.StarJustOpened) {
@@ -787,21 +808,51 @@ export default class CodeBlockWriter {
 
     this._internalWrite(this._newLine);
     this._isOnFirstLineOfBlock = false;
-    this._dequeueQueuedIndentation();
+    this._dequeueQueuedIndentation(isDeferredNewLine);
   }
 
   /** @internal */
-  private _dequeueQueuedIndentation() {
-    if (this._queuedIndentation == null) {
+  private _dequeueQueuedIndentation(isDeferredNewLine: boolean) {
+    if (this._queuedIndentation == null && this._savedIndentationStates.length === 0) {
       return;
     }
 
-    if (this._queuedOnlyIfNotBlock && wasLastBlock(this)) {
-      this._queuedIndentation = undefined;
-      this._queuedOnlyIfNotBlock = undefined;
-    } else {
-      this._currentIndentation = this._queuedIndentation;
-      this._queuedIndentation = undefined;
+    let cachedWasLastBlock: boolean | undefined;
+
+    if (this._queuedIndentation != null) {
+      if (isDeferredNewLine && this._skipDequeueOnDeferredNewLine) {
+        this._skipDequeueOnDeferredNewLine = false;
+      } else {
+        if (this._queuedOnlyIfNotBlock && (cachedWasLastBlock ??= wasLastBlock(this) === true)) {
+          this._queuedIndentation = undefined;
+          this._queuedOnlyIfNotBlock = undefined;
+        } else {
+          this._currentIndentation = this._queuedIndentation;
+          this._queuedIndentation = undefined;
+          this._queuedOnlyIfNotBlock = undefined;
+        }
+        this._skipDequeueOnDeferredNewLine = false;
+      }
+    }
+
+    for (let i = 0; i < this._savedIndentationStates.length; i++) {
+      const state = this._savedIndentationStates[i];
+      if (state.queued == null) {
+        continue;
+      }
+      if (isDeferredNewLine && state.skipDequeueOnDeferredNewLine) {
+        state.skipDequeueOnDeferredNewLine = false;
+      } else {
+        if (state.queuedOnlyIfNotBlock && (cachedWasLastBlock ??= wasLastBlock(this) === true)) {
+          state.queued = undefined;
+          state.queuedOnlyIfNotBlock = undefined;
+        } else {
+          state.current = state.queued;
+          state.queued = undefined;
+          state.queuedOnlyIfNotBlock = undefined;
+        }
+        state.skipDequeueOnDeferredNewLine = false;
+      }
     }
 
     function wasLastBlock(writer: CodeBlockWriter) {
@@ -1066,7 +1117,7 @@ export default class CodeBlockWriter {
       return;
     }
     this._newLineOnNextWrite = false;
-    this.newLine();
+    this._baseWriteNewline(/* isDeferredNewLine */ true);
   }
 
   /** @internal */
@@ -1101,10 +1152,22 @@ export default class CodeBlockWriter {
   }
 
   /** @internal */
+  private _applyQueuedIndentationForPendingDeferredNewLine() {
+    if (this._newLineOnNextWrite && this._queuedIndentation != null && !this._skipDequeueOnDeferredNewLine) {
+      if (!this._queuedOnlyIfNotBlock || this._getLastCharCodeWithOffset(0) !== CHARS.OPEN_BRACE) {
+        this._currentIndentation = this._queuedIndentation;
+      }
+      this._queuedIndentation = undefined;
+      this._queuedOnlyIfNotBlock = undefined;
+    }
+  }
+
+  /** @internal */
   private _setIndentationState(state: IndentationLevelState) {
     this._currentIndentation = state.current;
     this._queuedIndentation = state.queued;
     this._queuedOnlyIfNotBlock = state.queuedOnlyIfNotBlock;
+    this._skipDequeueOnDeferredNewLine = state.skipDequeueOnDeferredNewLine;
   }
 
   /** @internal */
@@ -1113,6 +1176,7 @@ export default class CodeBlockWriter {
       current: this._currentIndentation,
       queued: this._queuedIndentation,
       queuedOnlyIfNotBlock: this._queuedOnlyIfNotBlock,
+      skipDequeueOnDeferredNewLine: this._skipDequeueOnDeferredNewLine,
     };
   }
 }
@@ -1121,6 +1185,7 @@ interface IndentationLevelState {
   current: number;
   queued: number | undefined;
   queuedOnlyIfNotBlock: true | undefined;
+  skipDequeueOnDeferredNewLine: boolean;
 }
 
 const PLUS_CHAR_CODE = "+".charCodeAt(0);
