@@ -1364,6 +1364,36 @@ describe("#isInString", () => {
     doTest("`${`${t}`}`", [false, true, true, false, true, true, false, false, true, false, true, false]);
   });
 
+  it("should handle nested braces inside template spans", () => {
+    doTest("`${{a:1}}`", [false, true, true, false, false, false, false, false, false, true, false]);
+    doTest("`${{a:{b:1}}}`", [false, true, true, false, false, false, false, false, false, false, false, false, false, true, false]);
+    doTest("`${{a:`}`}}`", [false, true, true, false, false, false, false, true, true, false, false, true, false]);
+    doTest("`${{a:\"}\"}}`", [false, true, true, false, false, false, false, true, true, false, false, true, false]);
+    doTest("`${\"{\"}`", [false, true, true, false, true, true, false, true, false]);
+    doTest("`${`{`}`", [false, true, true, false, true, true, false, true, false]);
+    doTest("`${/*{*/a}`", [false, true, true, false, false, false, false, false, false, false, true, false]);
+
+    const writer = new CodeBlockWriter();
+    writer.block(() => {
+      writer.write("const s = `${{ a: 1 }\n.a}`;");
+    });
+    expect(writer.toString()).to.equal("{\n    const s = `${{ a: 1 }\n    .a}`;\n}");
+
+    const nestedTemplateWriter = new CodeBlockWriter();
+    nestedTemplateWriter.block(() => {
+      nestedTemplateWriter.write("const s = `${{ a: 1 }.a + `hi\nthere`}`;");
+    });
+    expect(nestedTemplateWriter.toString()).to.equal("{\n    const s = `${{ a: 1 }.a + `hi\nthere`}`;\n}");
+
+    const inlineBlockWriter = new CodeBlockWriter();
+    inlineBlockWriter.write("`${").inlineBlock(() => inlineBlockWriter.write("a: 1"));
+    expect(inlineBlockWriter.isInString()).to.equal(false);
+    inlineBlockWriter.write("}");
+    expect(inlineBlockWriter.isInString()).to.equal(true);
+    inlineBlockWriter.write("`");
+    expect(inlineBlockWriter.isInString()).to.equal(false);
+  });
+
   it("should not be in a string while comments", () => {
     doTest("//'t'", [false, false, false, false, false, false]);
   });
