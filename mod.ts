@@ -7,6 +7,14 @@ enum CommentChar {
   StarJustOpened,
 }
 
+/** @internal */
+enum PendingSlash {
+  None,
+  NonRegex,
+  Regex,
+  RegexExceptGreaterThan,
+}
+
 /**
  * Options for the writer.
  */
@@ -45,15 +53,14 @@ const CHARS = {
   BACK_TICK: "`".charCodeAt(0),
   OPEN_BRACE: "{".charCodeAt(0),
   CLOSE_BRACE: "}".charCodeAt(0),
+  OPEN_BRACKET: "[".charCodeAt(0),
+  CLOSE_BRACKET: "]".charCodeAt(0),
   DOLLAR_SIGN: "$".charCodeAt(0),
   SPACE: " ".charCodeAt(0),
   TAB: "\t".charCodeAt(0),
 };
 const isCharToHandle = new Set<number>([
-  CHARS.BACK_SLASH,
   CHARS.FORWARD_SLASH,
-  CHARS.NEW_LINE,
-  CHARS.CARRIAGE_RETURN,
   CHARS.ASTERISK,
   CHARS.DOUBLE_QUOTE,
   CHARS.SINGLE_QUOTE,
@@ -89,11 +96,13 @@ export default class CodeBlockWriter {
   /** @internal */
   private _currentCommentChar: CommentChar | undefined = undefined;
   /** @internal */
-  private _lastCharWasCommentClose = false;
-  /** @internal */
   private _stringCharStack: number[] = [];
   /** @internal */
   private _isInRegEx = false;
+  /** @internal */
+  private _isInRegExCharClass = false;
+  /** @internal */
+  private _pendingSlash = PendingSlash.None;
   /** @internal */
   private _isOnFirstLineOfBlock = true;
   // An array of strings is used rather than a single string because it was
@@ -767,7 +776,9 @@ export default class CodeBlockWriter {
     } else if (this._currentCommentChar === CommentChar.StarJustOpened) {
       this._currentCommentChar = CommentChar.Star;
     }
-    this._lastCharWasCommentClose = false;
+    this._isInRegEx = false;
+    this._isInRegExCharClass = false;
+    this._pendingSlash = PendingSlash.None;
 
     const lastStringCharOnStack = this._stringCharStack[this._stringCharStack.length - 1];
     if ((lastStringCharOnStack === CHARS.DOUBLE_QUOTE || lastStringCharOnStack === CHARS.SINGLE_QUOTE) && !this._isCharEscaped("", 0)) {
@@ -820,6 +831,46 @@ export default class CodeBlockWriter {
     for (let i = 0; i < str.length; i++) {
       const currentChar = str.charCodeAt(i);
 
+      if (this._pendingSlash !== PendingSlash.None) {
+        const pendingSlash = this._pendingSlash;
+        this._pendingSlash = PendingSlash.None;
+        if (currentChar === CHARS.FORWARD_SLASH) {
+          this._currentCommentChar = CommentChar.Line;
+          continue;
+        } else if (currentChar === CHARS.ASTERISK) {
+          this._currentCommentChar = CommentChar.StarJustOpened;
+          continue;
+        } else if (
+          (pendingSlash === PendingSlash.Regex
+            || (pendingSlash === PendingSlash.RegexExceptGreaterThan && currentChar !== GREATER_THAN_CHAR_CODE))
+          && currentChar !== CHARS.NEW_LINE && currentChar !== CHARS.CARRIAGE_RETURN
+        ) {
+          this._isInRegEx = true;
+          this._isInRegExCharClass = currentChar === CHARS.OPEN_BRACKET;
+          continue;
+        }
+      }
+
+      if (this._isInRegEx) {
+        if (currentChar === CHARS.CARRIAGE_RETURN || currentChar === CHARS.NEW_LINE) {
+          this._isInRegEx = false;
+          this._isInRegExCharClass = false;
+        } else if (currentChar === CHARS.OPEN_BRACKET && !this._isInRegExCharClass) {
+          if (!this._isCharEscaped(str, i)) {
+            this._isInRegExCharClass = true;
+          }
+        } else if (currentChar === CHARS.CLOSE_BRACKET && this._isInRegExCharClass) {
+          if (!this._isCharEscaped(str, i)) {
+            this._isInRegExCharClass = false;
+          }
+        } else if (currentChar === CHARS.FORWARD_SLASH && !this._isInRegExCharClass) {
+          if (!this._isCharEscaped(str, i)) {
+            this._isInRegEx = false;
+          }
+        }
+        continue;
+      }
+
       // This is a performance optimization to short circuit all the checks below. If the current char
       // is not in this set then it won't change any internal state so no need to continue and do
       // so many other checks (this made it 3x faster in one scenario I tested).
@@ -827,45 +878,39 @@ export default class CodeBlockWriter {
         continue;
       }
 
-      // safe across skipped non-handled chars because every consumer also checks pastChar === '/' (which is in isCharToHandle)
-      const wasCommentClose = this._lastCharWasCommentClose;
-      this._lastCharWasCommentClose = false;
-
-      const pastChar = i === 0 ? this._getLastCharCodeWithOffset(0) : str.charCodeAt(i - 1);
-      const pastPastChar = i === 0 ? this._getLastCharCodeWithOffset(1) : i === 1 ? this._getLastCharCodeWithOffset(0) : str.charCodeAt(i - 2);
-
-      // handle regex
-      if (this._isInRegEx) {
-        if (pastChar === CHARS.FORWARD_SLASH && (pastPastChar !== CHARS.BACK_SLASH || !this._isCharEscaped(str, i - 1)) || pastChar === CHARS.NEW_LINE) {
-          this._isInRegEx = false;
-        } else {
-          continue;
-        }
-      } else if (!this.isInString() && !this.isInComment() && !wasCommentClose && isRegExStart(currentChar, pastChar, pastPastChar)) {
-        this._isInRegEx = true;
-        continue;
-      }
-
-      // handle comments
+      // handle comments and slash starts
       if (!this.isInString()) {
         if (this._currentCommentChar === CommentChar.StarJustOpened) {
           this._currentCommentChar = CommentChar.Star;
           continue;
-        } else if (this._currentCommentChar == null && !wasCommentClose && pastChar === CHARS.FORWARD_SLASH && currentChar === CHARS.FORWARD_SLASH) {
-          this._currentCommentChar = CommentChar.Line;
-        } else if (this._currentCommentChar == null && !wasCommentClose && pastChar === CHARS.FORWARD_SLASH && currentChar === CHARS.ASTERISK) {
-          this._currentCommentChar = CommentChar.StarJustOpened;
-        } else if (this._currentCommentChar === CommentChar.Star && pastChar === CHARS.ASTERISK && currentChar === CHARS.FORWARD_SLASH) {
-          this._currentCommentChar = undefined;
-          this._lastCharWasCommentClose = true;
+        } else if (this._currentCommentChar === CommentChar.Star) {
+          const pastChar = i === 0 ? this._getLastCharCodeWithOffset(0) : str.charCodeAt(i - 1);
+          if (pastChar === CHARS.ASTERISK && currentChar === CHARS.FORWARD_SLASH) {
+            this._currentCommentChar = undefined;
+          }
+          continue;
+        } else if (this._currentCommentChar === CommentChar.Line) {
+          continue;
+        } else if (currentChar === CHARS.FORWARD_SLASH) {
+          if (i + 1 < str.length) {
+            const nextChar = str.charCodeAt(i + 1);
+            if (nextChar === CHARS.FORWARD_SLASH) {
+              this._currentCommentChar = CommentChar.Line;
+              i++;
+              continue;
+            } else if (nextChar === CHARS.ASTERISK) {
+              this._currentCommentChar = CommentChar.StarJustOpened;
+              i++;
+              continue;
+            }
+          }
+          this._pendingSlash = this._getPendingSlashKind(str, i);
           continue;
         }
       }
-      if (this.isInComment()) {
-        continue;
-      }
 
       // handle strings
+      const pastChar = i === 0 ? this._getLastCharCodeWithOffset(0) : str.charCodeAt(i - 1);
       const lastStringCharOnStack = this._stringCharStack.length === 0 ? undefined : this._stringCharStack[this._stringCharStack.length - 1];
       if (
         (currentChar === CHARS.DOUBLE_QUOTE || currentChar === CHARS.SINGLE_QUOTE || currentChar === CHARS.BACK_TICK)
@@ -880,13 +925,71 @@ export default class CodeBlockWriter {
         currentChar === CHARS.OPEN_BRACE
         && (lastStringCharOnStack === CHARS.OPEN_BRACE
           || (lastStringCharOnStack === CHARS.BACK_TICK && pastChar === CHARS.DOLLAR_SIGN
-            && (pastPastChar !== CHARS.BACK_SLASH || !this._isCharEscaped(str, i - 1))))
+            && !this._isCharEscaped(str, i - 1)))
       ) {
         this._stringCharStack.push(currentChar);
       } else if (currentChar === CHARS.CLOSE_BRACE && lastStringCharOnStack === CHARS.OPEN_BRACE) {
         this._stringCharStack.pop();
       }
     }
+  }
+
+  /** @internal */
+  private _getPendingSlashKind(str: string, slashIndex: number) {
+    let offset = 0;
+    let prevChar = this._getCharCodeBefore(str, slashIndex, offset);
+    // skip `!` as well so prefix `!` resolves to its preceding token while postfix non-null `a!` resolves to `a`
+    while (prevChar === CHARS.SPACE || prevChar === CHARS.TAB || prevChar === EXCLAMATION_CHAR_CODE) {
+      offset++;
+      prevChar = this._getCharCodeBefore(str, slashIndex, offset);
+    }
+
+    if (prevChar === CHARS.NEW_LINE || prevChar === CHARS.CARRIAGE_RETURN) {
+      return PendingSlash.RegexExceptGreaterThan;
+    }
+    if (prevChar === undefined || REGEX_PRECEDING_CHARS.has(prevChar)) {
+      return PendingSlash.Regex;
+    }
+    if (prevChar === PLUS_CHAR_CODE) {
+      return this._getCharCodeBefore(str, slashIndex, offset + 1) !== PLUS_CHAR_CODE ? PendingSlash.Regex : PendingSlash.NonRegex;
+    }
+    if (prevChar === MINUS_CHAR_CODE) {
+      return this._getCharCodeBefore(str, slashIndex, offset + 1) !== MINUS_CHAR_CODE ? PendingSlash.Regex : PendingSlash.NonRegex;
+    }
+    if (prevChar === GREATER_THAN_CHAR_CODE) {
+      return this._getCharCodeBefore(str, slashIndex, offset + 1) === EQUALS_CHAR_CODE ? PendingSlash.Regex : PendingSlash.NonRegex;
+    }
+    if (isIdentifierChar(prevChar)) {
+      let word = "";
+      let charCode: number | undefined = prevChar;
+      while (charCode !== undefined && isIdentifierChar(charCode)) {
+        if (word.length >= MAX_REGEX_PRECEDING_KEYWORD_LENGTH) {
+          return PendingSlash.NonRegex;
+        }
+        word = String.fromCharCode(charCode) + word;
+        offset++;
+        charCode = this._getCharCodeBefore(str, slashIndex, offset);
+      }
+      if (!REGEX_PRECEDING_KEYWORDS.has(word)) {
+        return PendingSlash.NonRegex;
+      }
+      while (charCode === CHARS.SPACE || charCode === CHARS.TAB) {
+        offset++;
+        charCode = this._getCharCodeBefore(str, slashIndex, offset);
+      }
+      if (charCode === PERIOD_CHAR_CODE || charCode === HASH_CHAR_CODE) {
+        return PendingSlash.NonRegex;
+      }
+      return word === "return" || word === "default" ? PendingSlash.Regex : PendingSlash.RegexExceptGreaterThan;
+    }
+    return PendingSlash.NonRegex;
+  }
+
+  /** @internal */
+  private _getCharCodeBefore(str: string, index: number, offset: number) {
+    return offset < index
+      ? str.charCodeAt(index - 1 - offset)
+      : this._getLastCharCodeWithOffset(offset - index);
   }
 
   /** @internal - This is private, but exposed for testing. */
@@ -1020,12 +1123,56 @@ interface IndentationLevelState {
   queuedOnlyIfNotBlock: true | undefined;
 }
 
-function isRegExStart(currentChar: number, pastChar: number | undefined, pastPastChar: number | undefined) {
-  return pastChar === CHARS.FORWARD_SLASH
-    && currentChar !== CHARS.FORWARD_SLASH
-    && currentChar !== CHARS.ASTERISK
-    && pastPastChar !== CHARS.ASTERISK
-    && pastPastChar !== CHARS.FORWARD_SLASH;
+const PLUS_CHAR_CODE = "+".charCodeAt(0);
+const MINUS_CHAR_CODE = "-".charCodeAt(0);
+const EQUALS_CHAR_CODE = "=".charCodeAt(0);
+const GREATER_THAN_CHAR_CODE = ">".charCodeAt(0);
+const EXCLAMATION_CHAR_CODE = "!".charCodeAt(0);
+const PERIOD_CHAR_CODE = ".".charCodeAt(0);
+const HASH_CHAR_CODE = "#".charCodeAt(0);
+const MAX_REGEX_PRECEDING_KEYWORD_LENGTH = 10;
+
+const REGEX_PRECEDING_CHARS = new Set<number>([
+  EQUALS_CHAR_CODE,
+  "(".charCodeAt(0),
+  CHARS.OPEN_BRACKET,
+  CHARS.OPEN_BRACE,
+  ",".charCodeAt(0),
+  ";".charCodeAt(0),
+  ":".charCodeAt(0),
+  "?".charCodeAt(0),
+  "&".charCodeAt(0),
+  "|".charCodeAt(0),
+  "^".charCodeAt(0),
+  "~".charCodeAt(0),
+  CHARS.ASTERISK,
+  "%".charCodeAt(0),
+]);
+
+const REGEX_PRECEDING_KEYWORDS = new Set<string>([
+  "return",
+  "default",
+  "case",
+  "throw",
+  "in",
+  "of",
+  "instanceof",
+  "typeof",
+  "void",
+  "delete",
+  "new",
+  "yield",
+  "await",
+  "do",
+  "else",
+]);
+
+function isIdentifierChar(charCode: number) {
+  return (charCode >= 97 && charCode <= 122)
+    || (charCode >= 65 && charCode <= 90)
+    || (charCode >= 48 && charCode <= 57)
+    || charCode === 95
+    || charCode === 36;
 }
 
 function getIndentationText(useTabs: boolean, numberSpaces: number) {
