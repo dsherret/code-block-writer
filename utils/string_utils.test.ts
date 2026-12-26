@@ -34,6 +34,31 @@ describe("escapeForWithinString", () => {
     doTest("a\r\n\rb", "a\\r\\n\\\n\\rb");
     doTest("\\\r", "\\\\\\r");
   });
+
+  it("should return plain strings unchanged", () => {
+    doTest("", "");
+    doTest("plain text 'with single quotes'", "plain text 'with single quotes'");
+    doQuoteTest(`plain text "with double quotes"`, "'", `plain text "with double quotes"`);
+  });
+
+  it("should escape characters at the start and end of strings", () => {
+    doTest(`"`, `\\"`);
+    doTest(`\\`, `\\\\`);
+    doTest(`\n`, `\\n\\\n`);
+    doTest(`\r`, `\\r`);
+    doTest(`\r\n`, `\\r\\n\\\n`);
+    doQuoteTest(`'a`, "'", `\\'a`);
+    doQuoteTest(`a'`, "'", `a\\'`);
+    doTest(`abc"`, `abc\\"`);
+    doTest(`abc\\`, `abc\\\\`);
+    doTest(`abc\n`, `abc\\n\\\n`);
+    doTest(`abc\r\n`, `abc\\r\\n\\\n`);
+  });
+
+  it("should support custom quote characters", () => {
+    doQuoteTest("plain text", "`", "plain text");
+    doQuoteTest("a`b", "`", "a\\`b");
+  });
 });
 
 describe("getStringFromStrOrFunc", () => {
