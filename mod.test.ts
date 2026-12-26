@@ -1099,6 +1099,57 @@ describe("#withIndentationLevel", () => {
     });
     expect(writer.getIndentationLevel()).to.equal(0);
   });
+
+  it("should not be overridden by an outer hanging indent across newlines", () => {
+    const writer = new CodeBlockWriter();
+    writer.hangingIndent(() => {
+      writer.withIndentationLevel(0, () => {
+        writer.writeLine("line1");
+        writer.writeLine("line2");
+      });
+      writer.write("line3");
+    });
+    expect(writer.toString()).to.equal("line1\nline2\n    line3");
+  });
+
+  it("should preserve an outer hanging indent when no newline is written inside", () => {
+    const writer = new CodeBlockWriter();
+    writer.hangingIndent(() => {
+      writer.write("a");
+      writer.withIndentationLevel(0, () => {
+        writer.write("b");
+      });
+      writer.write("\nc");
+    });
+    expect(writer.toString()).to.equal("ab\n    c");
+  });
+
+  it("should track queued indentation of 0 across withIndentationLevel", () => {
+    const writer = new CodeBlockWriter();
+    writer.setIndentationLevel(2);
+    writer.queueIndentationLevel(0);
+    writer.withIndentationLevel(1, () => {
+      writer.writeLine("a");
+      writer.writeLine("b");
+    });
+    writer.write("c");
+    expect(writer.toString()).to.equal("    a\n    b\nc");
+  });
+
+  it("should unwind saved indentation state if callback or argument validation throws", () => {
+    const writer = new CodeBlockWriter();
+    writer.hangingIndent(() => {
+      expect(() => writer.withIndentationLevel(-1, () => {})).to.throw();
+      expect(() =>
+        writer.withIndentationLevel(0, () => {
+          throw new Error("boom");
+        })
+      ).to.throw("boom");
+      writer.write("a\nb");
+    });
+    expect(writer.toString()).to.equal("a\n    b");
+    expect(writer.getIndentationLevel()).to.equal(0);
+  });
 });
 
 describe("#queueIndentationLevel", () => {
@@ -1171,6 +1222,37 @@ describe("#queueIndentationLevel", () => {
 
     expect(writer.toString()).to.equal("t\n    t\n        t\n        t\n");
   });
+
+  it("should clear queued indentation when setIndentationLevel is called before a newline", () => {
+    const writer = new CodeBlockWriter();
+    writer.queueIndentationLevel(1);
+    writer.setIndentationLevel(0);
+    writer.writeLine("line1");
+    writer.writeLine("line2");
+
+    expect(writer.toString()).to.equal("line1\nline2\n");
+  });
+
+  it("should not dequeue on the deferred newline after a block", () => {
+    const writer = new CodeBlockWriter();
+    writer.block(() => writer.write("a"));
+    writer.queueIndentationLevel(1);
+    writer.write("b\nc");
+
+    expect(writer.toString()).to.equal("{\n    a\n}\nb\n    c");
+  });
+
+  it("should apply a pending queued indent before re-queuing after an indent block", () => {
+    const writer = new CodeBlockWriter();
+    writer.queueIndentationLevel(1);
+    writer.indent(() => writer.write("a"));
+    expect(() => writer.queueIndentationLevel(-1)).to.throw();
+    writer.hangingIndent(() => {
+      writer.write("b\nc");
+    });
+
+    expect(writer.toString()).to.equal("    a\n    b\n        c");
+  });
 });
 
 describe("#hangingIndent", () => {
@@ -1217,6 +1299,92 @@ describe("#hangingIndent", () => {
       writer.quote("t\nu").newLine().write("t");
     });
     expect(writer.toString()).to.equal(`"t\\n\\\nu"\n    t`);
+  });
+
+  it("should not indent the first line when called after a block or indent block", () => {
+    const afterBlock = new CodeBlockWriter();
+    afterBlock.block(() => afterBlock.write("a"));
+    afterBlock.hangingIndent(() => {
+      afterBlock.write("b\nc");
+    });
+    expect(afterBlock.toString()).to.equal("{\n    a\n}\nb\n    c");
+
+    const afterBlockWriteLine = new CodeBlockWriter();
+    afterBlockWriteLine.block(() => afterBlockWriteLine.write("a"));
+    afterBlockWriteLine.hangingIndent(() => {
+      afterBlockWriteLine.writeLine("b");
+      afterBlockWriteLine.writeLine("c");
+    });
+    expect(afterBlockWriteLine.toString()).to.equal("{\n    a\n}\nb\n    c\n");
+
+    const afterBlockEmpty = new CodeBlockWriter();
+    afterBlockEmpty.block(() => afterBlockEmpty.write("a"));
+    afterBlockEmpty.hangingIndent(() => {});
+    expect(afterBlockEmpty.toString()).to.equal("{\n    a\n}");
+
+    const afterIndent = new CodeBlockWriter();
+    afterIndent.write("a").indent(() => afterIndent.write("b"));
+    afterIndent.hangingIndent(() => {
+      afterIndent.write("c\nd");
+    });
+    expect(afterIndent.toString()).to.equal("a\n    b\nc\n    d");
+  });
+
+  it("should keep hanging indentation after a nested hangingIndent writes a newline", () => {
+    const writer = new CodeBlockWriter();
+    writer.hangingIndent(() => {
+      writer.write("p");
+      writer.hangingIndent(() => {
+        writer.write(": string\n| number\n");
+      });
+      writer.write("q");
+    });
+    expect(writer.toString()).to.equal("p: string\n    | number\n    q");
+  });
+
+  it("should handle nested hangingIndent after an indent block with pending outer hanging indent", () => {
+    const atStart = new CodeBlockWriter();
+    atStart.hangingIndent(() => {
+      atStart.indent(() => atStart.write("a"));
+      atStart.hangingIndent(() => {
+        atStart.write("b\nc");
+      });
+      atStart.write("\nd");
+    });
+    expect(atStart.toString()).to.equal("    a\n    b\n        c\n    d");
+
+    const afterNewLine = new CodeBlockWriter();
+    afterNewLine.writeLine("x");
+    afterNewLine.hangingIndent(() => {
+      afterNewLine.indent(() => afterNewLine.write("a"));
+      afterNewLine.hangingIndentUnlessBlock(() => {
+        afterNewLine.write("b").block(() => afterNewLine.write("c"));
+      });
+    });
+    expect(afterNewLine.toString()).to.equal("x\n    a\n    b {\n        c\n    }");
+
+    const emptyInner = new CodeBlockWriter();
+    emptyInner.hangingIndent(() => {
+      emptyInner.indent(() => emptyInner.write("a"));
+      emptyInner.hangingIndent(() => {});
+    });
+    expect(emptyInner.toString()).to.equal("    a");
+  });
+
+  it("should handle newLineIfLastNot and blankLine after a block inside hangingIndent", () => {
+    const withNewLineIfLastNot = new CodeBlockWriter();
+    withNewLineIfLastNot.block(() => withNewLineIfLastNot.write("a"));
+    withNewLineIfLastNot.hangingIndent(() => {
+      withNewLineIfLastNot.newLineIfLastNot().write("b\nc");
+    });
+    expect(withNewLineIfLastNot.toString()).to.equal("{\n    a\n}\nb\n    c");
+
+    const withBlankLine = new CodeBlockWriter();
+    withBlankLine.block(() => withBlankLine.write("a"));
+    withBlankLine.hangingIndent(() => {
+      withBlankLine.blankLine().write("b");
+    });
+    expect(withBlankLine.toString()).to.equal("{\n    a\n}\n\n    b");
   });
 });
 
@@ -1273,6 +1441,94 @@ describe("#hangingIndentUnlessBlock", () => {
       writer.block(() => writer.write("u"));
     });
     expect(writer.toString()).to.equal("`t{\nv` {\n    u\n}");
+  });
+
+  it("should not indent the first line or trigger hanging indent on a block after a previous block", () => {
+    const writer = new CodeBlockWriter();
+    writer.block(() => writer.write("a"));
+    writer.hangingIndentUnlessBlock(() => {
+      writer.write("b").block(() => writer.write("c"));
+    });
+    expect(writer.toString()).to.equal("{\n    a\n}\nb {\n    c\n}");
+
+    const crlfWriter = new CodeBlockWriter({ newLine: "\r\n" });
+    crlfWriter.block(() => crlfWriter.write("a"));
+    crlfWriter.hangingIndentUnlessBlock(() => {
+      crlfWriter.write("b").block(() => crlfWriter.write("c"));
+    });
+    expect(crlfWriter.toString()).to.equal("{\r\n    a\r\n}\r\nb {\r\n    c\r\n}");
+  });
+
+  it("should keep hanging indentation for a block after a nested hangingIndent writes a newline", () => {
+    const writer = new CodeBlockWriter();
+    writer.hangingIndentUnlessBlock(() => {
+      writer.write("p");
+      writer.hangingIndent(() => {
+        writer.write(": string\n| number");
+      });
+      writer.block(() => {
+        writer.write("x");
+      });
+    });
+    expect(writer.toString()).to.equal("p: string\n    | number {\n        x\n    }");
+
+    const crlfWriter = new CodeBlockWriter({ newLine: "\r\n" });
+    crlfWriter.hangingIndentUnlessBlock(() => {
+      crlfWriter.write("p");
+      crlfWriter.hangingIndent(() => {
+        crlfWriter.write(": string\r\n| number");
+      });
+      crlfWriter.block(() => {
+        crlfWriter.write("x");
+      });
+    });
+    expect(crlfWriter.toString()).to.equal("p: string\r\n    | number {\r\n        x\r\n    }");
+  });
+
+  it("should cancel outer hangingIndentUnlessBlock when an indent block ends with an open brace", () => {
+    const writer = new CodeBlockWriter();
+    writer.hangingIndentUnlessBlock(() => {
+      writer.indent(() => writer.write("a {"));
+      writer.hangingIndent(() => {
+        writer.write("b\nc");
+      });
+    });
+    expect(writer.toString()).to.equal("    a {\nb\n    c");
+  });
+
+  it("should update outer hangingIndentUnlessBlock across withIndentationLevel", () => {
+    const blockOnFirstLine = new CodeBlockWriter();
+    blockOnFirstLine.hangingIndentUnlessBlock(() => {
+      blockOnFirstLine.write("a");
+      blockOnFirstLine.withIndentationLevel(0, () => {
+        blockOnFirstLine.block(() => blockOnFirstLine.write("b"));
+      });
+      blockOnFirstLine.write("c");
+    });
+    expect(blockOnFirstLine.toString()).to.equal("a {\n    b\n}\nc");
+
+    const normalFirstLine = new CodeBlockWriter();
+    normalFirstLine.hangingIndentUnlessBlock(() => {
+      normalFirstLine.withIndentationLevel(0, () => {
+        normalFirstLine.writeLine("a");
+      });
+      normalFirstLine.write("b").block(() => normalFirstLine.write("c"));
+    });
+    expect(normalFirstLine.toString()).to.equal("a\n    b {\n        c\n    }");
+  });
+
+  it("should still cancel hanging indentation for a block when a nested hangingIndent writes no newline", () => {
+    const writer = new CodeBlockWriter();
+    writer.hangingIndentUnlessBlock(() => {
+      writer.write("p");
+      writer.hangingIndent(() => {
+        writer.write(": string");
+      });
+      writer.block(() => {
+        writer.write("x");
+      });
+    });
+    expect(writer.toString()).to.equal("p: string {\n    x\n}");
   });
 });
 
