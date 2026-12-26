@@ -214,6 +214,18 @@ function runTestsForNewLineChar(opts: { newLine: "\r\n" | "\n" }) {
         });
       });
     });
+
+    it("should restore indentation state if the callback throws", () => {
+      const writer = getWriter();
+      writer.setIndentationLevel(1);
+      expect(() =>
+        writer.block(() => {
+          throw new Error("boom");
+        })
+      ).to.throw("boom");
+      expect(writer.getIndentationLevel()).to.equal(1);
+      expect(writer.isOnFirstLineOfBlock()).to.equal(false);
+    });
   });
 
   describe("#inlineBlock()", () => {
@@ -234,6 +246,18 @@ function runTestsForNewLineChar(opts: { newLine: "\r\n" | "\n" }) {
         }).write(");");
       });
     });
+
+    it("should restore indentation state if the callback throws", () => {
+      const writer = getWriter();
+      writer.setIndentationLevel(1);
+      expect(() =>
+        writer.inlineBlock(() => {
+          throw new Error("boom");
+        })
+      ).to.throw("boom");
+      expect(writer.getIndentationLevel()).to.equal(1);
+      expect(writer.isOnFirstLineOfBlock()).to.equal(false);
+    });
   });
 
   describe("#indent()", () => {
@@ -253,9 +277,43 @@ function runTestsForNewLineChar(opts: { newLine: "\r\n" | "\n" }) {
           writer.writeLine("test").indent(2).write("test");
         });
       });
+
+      it("should do nothing when providing 0", () => {
+        doTest("", writer => {
+          writer.setIndentationLevel(1).indent(0);
+        });
+        doTest("{\n    a\n}", writer => {
+          writer.block(() => writer.write("a")).indent(0);
+        });
+      });
+
+      it("should throw without mutating when providing a negative number", () => {
+        const writer = getWriter();
+        writer.block(() => writer.write("a"));
+        expect(() => writer.indent(-1)).to.throw();
+        expect(writer.toString()).to.equal(`{${opts.newLine}    a${opts.newLine}}`);
+      });
     });
 
     describe("block argument", () => {
+      it("should not prepend a newline when empty on an empty writer", () => {
+        doTest("a", writer => {
+          writer.indent(() => {}).write("a");
+        });
+      });
+
+      it("should restore indentation state if the callback throws", () => {
+        const writer = getWriter();
+        writer.setIndentationLevel(1);
+        expect(() =>
+          writer.indent(() => {
+            throw new Error("boom");
+          })
+        ).to.throw("boom");
+        expect(writer.getIndentationLevel()).to.equal(1);
+        expect(writer.isOnFirstLineOfBlock()).to.equal(false);
+      });
+
       it("should indent text inside a block", () => {
         const expected = `test\n    inside`;
         doTest(expected, writer => {
@@ -615,9 +673,20 @@ test`;
       });
     });
 
+    it("should do nothing when providing 0", () => {
+      doTest("", writer => {
+        writer.setIndentationLevel(1).space(0);
+      });
+      doTest("{\n    a\n}", writer => {
+        writer.block(() => writer.write("a")).space(0);
+      });
+    });
+
     it("should throw if providing a negative number", () => {
-      const writer = new CodeBlockWriter();
+      const writer = getWriter();
+      writer.block(() => writer.write("a"));
       expect(() => writer.space(-1)).to.throw();
+      expect(writer.toString()).to.equal(`{${opts.newLine}    a${opts.newLine}}`);
     });
   });
 
@@ -670,9 +739,20 @@ test`;
       });
     });
 
+    it("should do nothing when providing 0", () => {
+      doTest("", writer => {
+        writer.setIndentationLevel(1).tab(0);
+      });
+      doTest("{\n    a\n}", writer => {
+        writer.block(() => writer.write("a")).tab(0);
+      });
+    });
+
     it("should throw if providing a negative number", () => {
-      const writer = new CodeBlockWriter();
+      const writer = getWriter();
+      writer.block(() => writer.write("a"));
       expect(() => writer.tab(-1)).to.throw();
+      expect(writer.toString()).to.equal(`{${opts.newLine}    a${opts.newLine}}`);
     });
   });
 
@@ -888,6 +968,31 @@ test`;
         .to.throw("Provided position of '1' was greater than the text length of '0'.");
     });
 
+    it("should throw if providing NaN", () => {
+      const writer = new CodeBlockWriter();
+      writer.write("ab");
+      expect(() => writer.unsafeInsert(NaN, "t"))
+        .to.throw("Provided position cannot be NaN.");
+    });
+
+    it("should support inserting an empty string without mutating the writer", () => {
+      doTest("ab", writer => {
+        writer.write("ab").unsafeInsert(1, "");
+        expect(writer.getLength()).to.equal(2);
+      });
+      doTest("", writer => {
+        writer.setIndentationLevel(1).unsafeInsert(0, "");
+        expect(writer.getLength()).to.equal(0);
+      });
+      doTest("{\n    a\n}", writer => {
+        writer.block(() => writer.write("a"));
+        writer.unsafeInsert(writer.getLength(), "");
+      });
+      const writer = new CodeBlockWriter();
+      expect(() => writer.unsafeInsert(-1, "")).to.throw("Provided position of '-1' was less than zero.");
+      expect(() => writer.unsafeInsert(NaN, "")).to.throw("Provided position cannot be NaN.");
+    });
+
     it("should support inserting at the beginning", () => {
       doTest("01234", writer => {
         writer.write("1234").unsafeInsert(0, "0");
@@ -956,6 +1061,13 @@ describe("#setIndentationLevel", () => {
   it("should throw when providing a negative number", () => {
     const writer = new CodeBlockWriter();
     expect(() => writer.setIndentationLevel(-1)).to.throw();
+  });
+
+  it("should throw when providing NaN or Infinity", () => {
+    const writer = new CodeBlockWriter();
+    expect(() => writer.setIndentationLevel(NaN)).to.throw("Passed in indentation level should be a finite number.");
+    expect(() => writer.setIndentationLevel(Infinity)).to.throw("Passed in indentation level should be a finite number.");
+    expect(() => writer.setIndentationLevel(-Infinity)).to.throw("Passed in indentation level should be a finite number.");
   });
 
   it("should throw when not providing a number or string", () => {
@@ -1156,6 +1268,13 @@ describe("#queueIndentationLevel", () => {
   it("should throw when providing a negative number", () => {
     const writer = new CodeBlockWriter();
     expect(() => writer.queueIndentationLevel(-1)).to.throw();
+  });
+
+  it("should throw when providing NaN or Infinity", () => {
+    const writer = new CodeBlockWriter();
+    expect(() => writer.queueIndentationLevel(NaN)).to.throw("Passed in indentation level should be a finite number.");
+    expect(() => writer.queueIndentationLevel(Infinity)).to.throw("Passed in indentation level should be a finite number.");
+    expect(() => writer.queueIndentationLevel(-Infinity)).to.throw("Passed in indentation level should be a finite number.");
   });
 
   it("should throw when not providing a number or string", () => {
@@ -1538,6 +1657,11 @@ describe("#endsWith", () => {
     writer.write(str);
     expect(writer.endsWith(text)).to.equal(expectedValue);
   }
+
+  it("should be true when checking for an empty string", () => {
+    doTest("", "", true);
+    doTest("test", "", true);
+  });
 
   it("should be true when equal", () => {
     doTest("test", "test", true);
