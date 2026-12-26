@@ -1262,6 +1262,7 @@ const REGEX_PRECEDING_KEYWORDS = new Set<string>([
   "else",
 ]);
 
+// include UTF-16 surrogates because charCodeAt checks single code units rather than decoded code points
 const NON_ASCII_IDENTIFIER_CHAR_REGEX = /[\p{ID_Continue}\u200C\u200D\uD800-\uDFFF]/u;
 
 function isIdentifierChar(charCode: number) {
