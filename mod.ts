@@ -126,6 +126,10 @@ export default class CodeBlockWriter {
   /** @internal */
   private _pendingSlash = PendingSlash.None;
   /** @internal */
+  private _blockCommentSlashKind = PendingSlash.None;
+  /** @internal */
+  private _blockCommentEndPos = -1;
+  /** @internal */
   private _isOnFirstLineOfBlock = true;
   // accumulate small writes into a bounded chunk before pushing to _texts so small writers
   // avoid array/join overhead while large writers avoid O(N^2) ConsString flattening.
@@ -682,6 +686,11 @@ export default class CodeBlockWriter {
     const texts = this._texts!;
     updateInternalArray();
     this._length += text.length;
+    if (pos < this._blockCommentEndPos) {
+      this._blockCommentEndPos += text.length;
+    } else if (pos === this._blockCommentEndPos) {
+      this._blockCommentEndPos = -1;
+    }
     if (this._lastCharCode === CHARS.NEW_LINE || this._lastCharCode === CHARS.CARRIAGE_RETURN) {
       this._recomputeTrailingNewLines();
     }
@@ -1124,6 +1133,7 @@ export default class CodeBlockWriter {
           this._currentCommentChar = CommentChar.Line;
           return;
         } else if (currentChar === CHARS.ASTERISK) {
+          this._blockCommentSlashKind = pendingSlash;
           this._currentCommentChar = CommentChar.StarJustOpened;
           i++;
           continue;
@@ -1175,12 +1185,14 @@ export default class CodeBlockWriter {
             return;
           }
           this._currentCommentChar = undefined;
+          this._blockCommentEndPos = this._length + closeIndex + 1;
           i = closeIndex + 2;
           continue;
         }
         // CommentChar.Star
         if (i === 0 && str.charCodeAt(0) === CHARS.FORWARD_SLASH && this._lastCharCode === CHARS.ASTERISK) {
           this._currentCommentChar = undefined;
+          this._blockCommentEndPos = this._length;
           i = 1;
           continue;
         }
@@ -1189,6 +1201,7 @@ export default class CodeBlockWriter {
           return;
         }
         this._currentCommentChar = undefined;
+        this._blockCommentEndPos = this._length + closeIndex + 1;
         i = closeIndex + 2;
         continue;
       }
@@ -1318,6 +1331,7 @@ export default class CodeBlockWriter {
         this._currentCommentChar = CommentChar.Line;
         return -1;
       } else if (nextChar === CHARS.ASTERISK) {
+        this._blockCommentSlashKind = this._getPendingSlashKind(str, slashIndex);
         this._currentCommentChar = CommentChar.StarJustOpened;
         return slashIndex + 2;
       }
@@ -1347,6 +1361,9 @@ export default class CodeBlockWriter {
       prevChar = this._getCharCodeBefore(str, slashIndex, offset);
     }
 
+    if (prevChar === CHARS.FORWARD_SLASH && this._length + slashIndex - 1 - offset === this._blockCommentEndPos) {
+      return this._blockCommentSlashKind;
+    }
     if (prevChar === CHARS.NEW_LINE || prevChar === CHARS.CARRIAGE_RETURN) {
       return PendingSlash.RegexExceptGreaterThan;
     }

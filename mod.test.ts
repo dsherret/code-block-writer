@@ -1932,6 +1932,64 @@ describe("#isInString", () => {
     expect(lineComment.isInComment()).to.equal(true);
   });
 
+  it("should classify a slash after a block comment by the token before the comment", () => {
+    expect(new CodeBlockWriter().write("const r = /* c */ /'a/;").isInString()).to.equal(false);
+    expect(new CodeBlockWriter().write("f(/** @type */ /\"a/, b);").isInString()).to.equal(false);
+    expect(new CodeBlockWriter().write("return /* a */ /* b */ /'a/;").isInString()).to.equal(false);
+    expect(new CodeBlockWriter().write("const r = /").write("* c */ /'a/;").isInString()).to.equal(false);
+    expect(new CodeBlockWriter().write("const r = /* c */").write(" /'a/;").isInString()).to.equal(false);
+    expect(new CodeBlockWriter().write("const r = /* c *").write("/ /'a/;").isInString()).to.equal(false);
+    expect(new CodeBlockWriter().write("const r = /**/ /'a/;").isInString()).to.equal(false);
+    expect(new CodeBlockWriter().write("const r = /*").write("*/ /'a/;").isInString()).to.equal(false);
+    expect(new CodeBlockWriter().write("const r = /*").write("*").write("/ /'a/;").isInString()).to.equal(false);
+    expect(new CodeBlockWriter().write("const r = /* c */").space().write("/'a/;").isInString()).to.equal(false);
+    expect(new CodeBlockWriter().write("const r = /* c */ !/'a/;").isInString()).to.equal(false);
+    expect(new CodeBlockWriter().write("const x = a /* c */ / 2 + 'px").isInString()).to.equal(true);
+    expect(new CodeBlockWriter().write("const x = a /* c */ ! / 2 + 'px").isInString()).to.equal(true);
+    expect(new CodeBlockWriter().write("const x = /a*/ / 2 + 'px").isInString()).to.equal(true);
+    expect(new CodeBlockWriter().write("const x = /a*/ /* c */ / 2 + 'px").isInString()).to.equal(true);
+    expect(new CodeBlockWriter().write("const a = /* first */ /a*/ /* second */ / 2 + 'px").isInString()).to.equal(true);
+    expect(new CodeBlockWriter().write("const el = <Comp\n  a={1}\n/* c */ /> || 'hi").isInString()).to.equal(true);
+    expect(new CodeBlockWriter().write("const el = <Fade in /* c */ /> || 'hi").isInString()).to.equal(true);
+    expect(new CodeBlockWriter().write("`${/* c */ /'a/}`").isInString()).to.equal(false);
+    expect(new CodeBlockWriter().write("`${a /* c */ / 2}").isInString()).to.equal(true);
+
+    const closedViaMethod = new CodeBlockWriter();
+    closedViaMethod.write("const r = /* c").closeComment().write(" /'a/;");
+    expect(closedViaMethod.isInString()).to.equal(false);
+
+    const multilineComment = new CodeBlockWriter();
+    multilineComment.block(() => {
+      multilineComment.write("const r = /* line 1\nline 2 */ /`/;");
+      multilineComment.writeLine("const x = 1;");
+    });
+    expect(multilineComment.isInString()).to.equal(false);
+    expect(multilineComment.toString()).to.equal("{\n    const r = /* line 1\n    line 2 */ /`/;\n    const x = 1;\n}");
+
+    const multilineCrlf = new CodeBlockWriter({ newLine: "\r\n" });
+    multilineCrlf.write("const r = /* line 1\r\nline 2 */ /'a/;");
+    expect(multilineCrlf.isInString()).to.equal(false);
+
+    const afterUnsafeInsert = new CodeBlockWriter();
+    afterUnsafeInsert.write("const r = /* c */");
+    afterUnsafeInsert.unsafeInsert(0, "// header\n");
+    afterUnsafeInsert.write(" /'a/;");
+    expect(afterUnsafeInsert.isInString()).to.equal(false);
+
+    const brokenByUnsafeInsert = new CodeBlockWriter();
+    brokenByUnsafeInsert.write("const r = /* c */");
+    brokenByUnsafeInsert.unsafeInsert(16, "x");
+    brokenByUnsafeInsert.write(" /'a/;");
+    expect(brokenByUnsafeInsert.isInString()).to.equal(true);
+
+    const writer = new CodeBlockWriter();
+    writer.block(() => {
+      writer.writeLine("const r = /* c */ /`/;");
+      writer.writeLine("const x = 1;");
+    });
+    expect(writer.toString()).to.equal("{\n    const r = /* c */ /`/;\n    const x = 1;\n}");
+  });
+
   it("should not misclassify division, non-null assertions, or JSX as a regex", () => {
     expect(new CodeBlockWriter().write("const x = a / b; const s = 'hi").isInString()).to.equal(true);
     expect(new CodeBlockWriter().write("const x = (a + b) / 2 + 'px").isInString()).to.equal(true);
