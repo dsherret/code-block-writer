@@ -13,7 +13,8 @@
     "npm:@ts-morph/bootstrap@0.22": "0.22.0",
     "npm:@types/chai@4.3": "4.3.14",
     "npm:chai@4.3.7": "4.3.7",
-    "npm:code-block-writer@^13.0.1": "13.0.1"
+    "npm:code-block-writer@^13.0.1": "13.0.1",
+    "npm:gagen@0.10": "0.10.0"
   },
   "jsr": {
     "@deno/cache-dir@0.8.0": {
@@ -173,6 +174,10 @@
         "to-regex-range"
       ]
     },
+    "gagen@0.10.0": {
+      "integrity": "sha512-0nbZPiM+XTAAJMUZNR5xaT7RDjG9ceoiCvKu1K8kOh2/wHthKAjp7YhMH7AV/taTp7dzDoN1cPTIwOmax7wV4g==",
+      "bin": true
+    },
     "get-func-name@2.0.2": {
       "integrity": "sha512-8vXOvuE167CtIc3OyItco7N/dpRtBbYOsPsXCz7X/PMnlGjYjSGuZJgM1Y7mmew7BKf9BqvLX2tnOVy1BBUsxQ=="
     },
@@ -257,7 +262,8 @@
   },
   "workspace": {
     "dependencies": [
-      "jsr:@deno/dnt@~0.41.1"
+      "jsr:@deno/dnt@~0.41.1",
+      "npm:gagen@0.10"
     ]
   }
 }
