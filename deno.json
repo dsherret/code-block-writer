@@ -9,6 +9,7 @@
     "npm"
   ],
   "imports": {
-    "@deno/dnt": "jsr:@deno/dnt@^0.41.1"
+    "@deno/dnt": "jsr:@deno/dnt@^0.41.1",
+    "gagen": "npm:gagen@^0.10.0"
   }
 }
