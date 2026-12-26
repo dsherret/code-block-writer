@@ -762,7 +762,7 @@ export default class CodeBlockWriter {
     }
 
     const lastStringCharOnStack = this._stringCharStack[this._stringCharStack.length - 1];
-    if ((lastStringCharOnStack === CHARS.DOUBLE_QUOTE || lastStringCharOnStack === CHARS.SINGLE_QUOTE) && this._getLastCharCodeWithOffset(0) !== CHARS.BACK_SLASH) {
+    if ((lastStringCharOnStack === CHARS.DOUBLE_QUOTE || lastStringCharOnStack === CHARS.SINGLE_QUOTE) && !this._isCharEscaped("", 0)) {
       this._stringCharStack.pop();
     }
 
@@ -824,7 +824,7 @@ export default class CodeBlockWriter {
 
       // handle regex
       if (this._isInRegEx) {
-        if (pastChar === CHARS.FORWARD_SLASH && pastPastChar !== CHARS.BACK_SLASH || pastChar === CHARS.NEW_LINE) {
+        if (pastChar === CHARS.FORWARD_SLASH && (pastPastChar !== CHARS.BACK_SLASH || !this._isCharEscaped(str, i - 1)) || pastChar === CHARS.NEW_LINE) {
           this._isInRegEx = false;
         } else {
           continue;
@@ -850,13 +850,19 @@ export default class CodeBlockWriter {
 
       // handle strings
       const lastStringCharOnStack = this._stringCharStack.length === 0 ? undefined : this._stringCharStack[this._stringCharStack.length - 1];
-      if (pastChar !== CHARS.BACK_SLASH && (currentChar === CHARS.DOUBLE_QUOTE || currentChar === CHARS.SINGLE_QUOTE || currentChar === CHARS.BACK_TICK)) {
+      if (
+        (currentChar === CHARS.DOUBLE_QUOTE || currentChar === CHARS.SINGLE_QUOTE || currentChar === CHARS.BACK_TICK)
+        && (pastChar !== CHARS.BACK_SLASH || !this._isCharEscaped(str, i))
+      ) {
         if (lastStringCharOnStack === currentChar) {
           this._stringCharStack.pop();
         } else if (lastStringCharOnStack === CHARS.OPEN_BRACE || lastStringCharOnStack === undefined) {
           this._stringCharStack.push(currentChar);
         }
-      } else if (pastPastChar !== CHARS.BACK_SLASH && pastChar === CHARS.DOLLAR_SIGN && currentChar === CHARS.OPEN_BRACE && lastStringCharOnStack === CHARS.BACK_TICK) {
+      } else if (
+        pastChar === CHARS.DOLLAR_SIGN && currentChar === CHARS.OPEN_BRACE && lastStringCharOnStack === CHARS.BACK_TICK
+        && (pastPastChar !== CHARS.BACK_SLASH || !this._isCharEscaped(str, i - 1))
+      ) {
         this._stringCharStack.push(currentChar);
       } else if (currentChar === CHARS.CLOSE_BRACE && lastStringCharOnStack === CHARS.OPEN_BRACE) {
         this._stringCharStack.pop();
@@ -879,6 +885,35 @@ export default class CodeBlockWriter {
       }
     }
     return undefined;
+  }
+
+  /** @internal */
+  private _isCharEscaped(str: string, index: number) {
+    let count = 0;
+    for (let i = index - 1; i >= 0; i--) {
+      if (str.charCodeAt(i) === CHARS.BACK_SLASH) {
+        count++;
+      } else {
+        return count % 2 === 1;
+      }
+    }
+    let skip = index < 0 ? -index : 0;
+    for (let i = this._texts.length - 1; i >= 0; i--) {
+      const currentText = this._texts[i];
+      if (skip >= currentText.length) {
+        skip -= currentText.length;
+        continue;
+      }
+      for (let j = currentText.length - 1 - skip; j >= 0; j--) {
+        if (currentText.charCodeAt(j) === CHARS.BACK_SLASH) {
+          count++;
+        } else {
+          return count % 2 === 1;
+        }
+      }
+      skip = 0;
+    }
+    return count % 2 === 1;
   }
 
   /** @internal */
