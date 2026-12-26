@@ -686,6 +686,11 @@ export default class CodeBlockWriter {
     const texts = this._texts!;
     updateInternalArray();
     this._length += text.length;
+    if (pos < this._blockCommentEndPos) {
+      this._blockCommentEndPos += text.length;
+    } else if (pos === this._blockCommentEndPos) {
+      this._blockCommentEndPos = -1;
+    }
     if (this._lastCharCode === CHARS.NEW_LINE || this._lastCharCode === CHARS.CARRIAGE_RETURN) {
       this._recomputeTrailingNewLines();
     }
