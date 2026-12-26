@@ -1956,6 +1956,23 @@ describe("#isInString", () => {
     expect(jsxInTemplate.isInString()).to.equal(false);
   });
 
+  it("should classify a slash after a block comment by the token before the comment", () => {
+    expect(new CodeBlockWriter().write("const r = /* c */ /'a/;").isInString()).to.equal(false);
+    expect(new CodeBlockWriter().write("f(/** @type */ /\"a/, b);").isInString()).to.equal(false);
+    expect(new CodeBlockWriter().write("return /* a */ /* b */ /'a/;").isInString()).to.equal(false);
+    expect(new CodeBlockWriter().write("const r = /").write("* c */ /'a/;").isInString()).to.equal(false);
+    expect(new CodeBlockWriter().write("const r = /* c */").write(" /'a/;").isInString()).to.equal(false);
+    expect(new CodeBlockWriter().write("const x = a /* c */ / 2 + 'px").isInString()).to.equal(true);
+    expect(new CodeBlockWriter().write("const x = /a*/ / 2 + 'px").isInString()).to.equal(true);
+
+    const writer = new CodeBlockWriter();
+    writer.block(() => {
+      writer.writeLine("const r = /* c */ /`/;");
+      writer.writeLine("const x = 1;");
+    });
+    expect(writer.toString()).to.equal("{\n    const r = /* c */ /`/;\n    const x = 1;\n}");
+  });
+
   it("should handle split writes around regex start and keywords", () => {
     const splitKeyword = new CodeBlockWriter();
     splitKeyword.write("ret").write("urn /a'b/;");

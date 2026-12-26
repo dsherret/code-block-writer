@@ -108,6 +108,10 @@ export default class CodeBlockWriter {
   /** @internal */
   private _pendingSlash = PendingSlash.None;
   /** @internal */
+  private _blockCommentSlashKind = PendingSlash.None;
+  /** @internal */
+  private _blockCommentEndPos = -1;
+  /** @internal */
   private _isOnFirstLineOfBlock = true;
   // An array of strings is used rather than a single string because it was
   // found to be ~11x faster when printing a 10K line file (~11s to ~1s).
@@ -916,6 +920,7 @@ export default class CodeBlockWriter {
           this._currentCommentChar = CommentChar.Line;
           continue;
         } else if (currentChar === CHARS.ASTERISK) {
+          this._blockCommentSlashKind = pendingSlash;
           this._currentCommentChar = CommentChar.StarJustOpened;
           continue;
         } else if (
@@ -965,6 +970,7 @@ export default class CodeBlockWriter {
           const pastChar = i === 0 ? this._getLastCharCodeWithOffset(0) : str.charCodeAt(i - 1);
           if (pastChar === CHARS.ASTERISK && currentChar === CHARS.FORWARD_SLASH) {
             this._currentCommentChar = undefined;
+            this._blockCommentEndPos = this._length + i;
           }
           continue;
         } else if (this._currentCommentChar === CommentChar.Line) {
@@ -977,6 +983,7 @@ export default class CodeBlockWriter {
               i++;
               continue;
             } else if (nextChar === CHARS.ASTERISK) {
+              this._blockCommentSlashKind = this._getPendingSlashKind(str, i);
               this._currentCommentChar = CommentChar.StarJustOpened;
               i++;
               continue;
@@ -1022,6 +1029,9 @@ export default class CodeBlockWriter {
       prevChar = this._getCharCodeBefore(str, slashIndex, offset);
     }
 
+    if (prevChar === CHARS.FORWARD_SLASH && this._length + slashIndex - 1 - offset === this._blockCommentEndPos) {
+      return this._blockCommentSlashKind;
+    }
     if (prevChar === CHARS.NEW_LINE || prevChar === CHARS.CARRIAGE_RETURN) {
       return PendingSlash.RegexExceptGreaterThan;
     }
