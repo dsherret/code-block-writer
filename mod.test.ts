@@ -556,6 +556,14 @@ test`;
         writer.quote("te\"\r\nst");
       });
     });
+
+    it("should escape standalone carriage returns", () => {
+      const expected = `"a\\rb"`;
+      doTest(expected, writer => {
+        writer.quote("a\rb");
+        expect(writer.isInString()).to.equal(false);
+      });
+    });
   });
 
   describe("#spaceIfLastNot()", () => {

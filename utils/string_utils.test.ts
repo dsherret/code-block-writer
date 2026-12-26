@@ -25,6 +25,15 @@ describe("escapeForWithinString", () => {
   it("should escape unicode escape sequences", () => {
     doQuoteTest(`\\u0009`, `"`, `\\\\u0009`);
   });
+
+  it("should escape standalone carriage returns", () => {
+    doTest("a\rb", "a\\rb");
+    doTest("a\r", "a\\r");
+    doTest("a\r\rb", "a\\r\\rb");
+    doTest("a\r\r\nb", "a\\r\\r\\n\\\nb");
+    doTest("a\r\n\rb", "a\\r\\n\\\n\\rb");
+    doTest("\\\r", "\\\\\\r");
+  });
 });
 
 describe("getStringFromStrOrFunc", () => {
@@ -34,5 +43,10 @@ describe("getStringFromStrOrFunc", () => {
 
   it("should return a string when given a function", () => {
     expect(getStringFromStrOrFunc(() => "test")).to.equal("test");
+  });
+
+  it("should return a string when given a function with a null prototype", () => {
+    const fn = Object.setPrototypeOf(() => "test", null);
+    expect(getStringFromStrOrFunc(fn)).to.equal("test");
   });
 });
