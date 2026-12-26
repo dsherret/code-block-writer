@@ -9,13 +9,13 @@ Code writer for JavaScript and TypeScript code.
 
 With Deno:
 
-```ts
+```sh
 deno add jsr:@david/code-block-writer
 ```
 
 Or with Node:
 
-```
+```sh
 npm install --save code-block-writer
 ```
 
@@ -66,23 +66,23 @@ class MyClass extends OtherClass {
 - `writeLine(text: string)` - Writes some text and adds a newline.
 - `newLine()` - Writes a newline.
 - `newLineIfLastNot()` - Writes a newline if what was written last wasn't a newline.
-- `blankLine()` - Writes a blank line. Does not allow consecutive blank lines.
+- `blankLine()` - Writes a blank line.
 - `blankLineIfLastNot()` - Writes a blank line if what was written last wasn't a blank line.
 - `quote()` - Writes a quote character.
 - `quote(text: string)` - Writes text surrounded in quotes.
 - `indent(times?: number)` - Indents the current line. Optionally indents multiple times when providing a number.
-- `indent(block?: () => void)` - Indents a block of code.
+- `indent(block: () => void)` - Indents a block of code.
 - `space(times?: number)` - Writes a space. Optionally writes multiple spaces when providing a number.
 - `spaceIfLastNot()` - Writes a space if the last was not a space.
 - `tab(times?: number)` - Writes a tab. Optionally writes multiple tabs when providing a number.
 - `tabIfLastNot()` - Writes a tab if the last was not a tab.
 - `write(text: string)` - Writes some text.
-- `conditionalNewLine(condition: boolean)` - Writes a newline if the condition is matched.
-- `conditionalBlankLine(condition: boolean)` - Writes a blank line if the condition is matched.
-- `conditionalWrite(condition: boolean, text: string)` - Writes if the condition is matched.
-- `conditionalWrite(condition: boolean, textFunc: () => string)` - Writes if the condition is matched.
-- `conditionalWriteLine(condition: boolean, text: string)` - Writes some text and adds a newline if the condition is matched.
-- `conditionalWriteLine(condition: boolean, textFunc: () => string)` - Writes some text and adds a newline if the condition is matched.
+- `conditionalNewLine(condition: boolean | undefined)` - Writes a newline if the condition is matched.
+- `conditionalBlankLine(condition: boolean | undefined)` - Writes a blank line if the condition is matched.
+- `conditionalWrite(condition: boolean | undefined, text: string)` - Writes if the condition is matched.
+- `conditionalWrite(condition: boolean | undefined, textFunc: () => string)` - Writes if the condition is matched.
+- `conditionalWriteLine(condition: boolean | undefined, text: string)` - Writes some text and adds a newline if the condition is matched.
+- `conditionalWriteLine(condition: boolean | undefined, textFunc: () => string)` - Writes some text and adds a newline if the condition is matched.
 - `setIndentationLevel(indentationLevel: number)` - Sets the current indentation level.
 - `setIndentationLevel(whitespaceText: string)` - Sets the current indentation level based on the provided whitespace text.
 - `withIndentationLevel(indentationLevel: number, action: () => void)` - Sets the indentation level within the provided action.
