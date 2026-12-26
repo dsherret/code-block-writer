@@ -1407,6 +1407,71 @@ describe("#isInString", () => {
   it("should handle escaped template spans", () => {
     doTest("`\\${t}`", [false, true, true, true, true, true, true, false]);
   });
+
+  it("should handle strings ending with escaped backslashes", () => {
+    doTest(`"\\\\"`, [false, true, true, true, false]);
+    doTest(`'\\\\'`, [false, true, true, true, false]);
+    doTest("`\\\\`", [false, true, true, true, false]);
+    doTest(`"\\\\\\""`, [false, true, true, true, true, true, false]);
+  });
+
+  it("should handle quote() with trailing backslash", () => {
+    const writer = new CodeBlockWriter();
+    writer.write("const p = ").quote("C:\\").write("; // dir");
+    expect(writer.isInString()).to.equal(false);
+    expect(writer.isInComment()).to.equal(true);
+    writer.closeComment();
+    expect(writer.toString()).to.equal(`const p = "C:\\\\"; // dir\n`);
+  });
+
+  it("should indent lines after a template literal ending in an escaped backslash", () => {
+    const writer = new CodeBlockWriter();
+    writer.block(() => {
+      writer.writeLine("const a = `\\\\`;");
+      writer.writeLine("const b = 1;");
+    });
+    expect(writer.toString()).to.equal("{\n    const a = `\\\\`;\n    const b = 1;\n}");
+  });
+
+  it("should handle escaped backslashes before quotes split across writes", () => {
+    const writer = new CodeBlockWriter();
+    writer.write(`"\\`).write(`\\"`);
+    expect(writer.isInString()).to.equal(false);
+  });
+
+  it("should handle escaped backslash before template span", () => {
+    doTest("`\\\\${t}`", [false, true, true, true, true, false, false, true, false]);
+    doTest("`\\\\\\${t}`", [false, true, true, true, true, true, true, true, true, false]);
+
+    expect(new CodeBlockWriter().write("`\\\\${t").isInString()).to.equal(false);
+    expect(new CodeBlockWriter().write("`\\\\\\${t").isInString()).to.equal(true);
+    expect(new CodeBlockWriter().write("`\\$").write("{").isInString()).to.equal(true);
+    expect(new CodeBlockWriter().write("`\\\\$").write("{").isInString()).to.equal(false);
+    expect(new CodeBlockWriter().write("`\\\\").write("${t").isInString()).to.equal(false);
+    expect(new CodeBlockWriter().write("`\\").write("\\${t").isInString()).to.equal(false);
+  });
+
+  it("should end single/double quoted string on newline after escaped backslash", () => {
+    doTest(`"a\\\\\nb`, [false, true, true, true, true, false, false]);
+    doTest(`'a\\\\\nb`, [false, true, true, true, true, false, false]);
+    doTest(`"a\\\\\\\nb`, [false, true, true, true, true, true, true, true]);
+
+    expect(new CodeBlockWriter({ newLine: "\r\n" }).write(`"a\\\\\r\nb`).isInString()).to.equal(false);
+    expect(new CodeBlockWriter({ newLine: "\r\n" }).write(`"a\\\\\\\r\nb`).isInString()).to.equal(true);
+    expect(new CodeBlockWriter().write(`"\\`).write(`\\`).newLine().isInString()).to.equal(false);
+  });
+
+  it("should handle escaped slashes and backslashes in regex", () => {
+    doTest(`/'\\/'a'`, [false, false, false, false, false, false, false, false]);
+    doTest(`/'\\\\/'a'`, [false, false, false, false, false, false, true, true, false]);
+    doTest(`/'\\\\\\/'a'`, [false, false, false, false, false, false, false, false, false, false]);
+
+    expect(new CodeBlockWriter().write(`/'\\\\/'a`).isInString()).to.equal(true);
+    expect(new CodeBlockWriter().write(`/'\\\\\\/'a`).isInString()).to.equal(false);
+    expect(new CodeBlockWriter().write(`/'\\\\/`).write(`'a`).isInString()).to.equal(true);
+    expect(new CodeBlockWriter().write(`/'\\\\`).write(`/'a`).isInString()).to.equal(true);
+    expect(new CodeBlockWriter().write(`/'\\`).write(`\\/'a`).isInString()).to.equal(true);
+  });
 });
 
 function runSequentialCheck<T>(
