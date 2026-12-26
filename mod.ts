@@ -860,8 +860,10 @@ export default class CodeBlockWriter {
           this._stringCharStack.push(currentChar);
         }
       } else if (
-        pastChar === CHARS.DOLLAR_SIGN && currentChar === CHARS.OPEN_BRACE && lastStringCharOnStack === CHARS.BACK_TICK
-        && (pastPastChar !== CHARS.BACK_SLASH || !this._isCharEscaped(str, i - 1))
+        currentChar === CHARS.OPEN_BRACE
+        && (lastStringCharOnStack === CHARS.OPEN_BRACE
+          || (lastStringCharOnStack === CHARS.BACK_TICK && pastChar === CHARS.DOLLAR_SIGN
+            && (pastPastChar !== CHARS.BACK_SLASH || !this._isCharEscaped(str, i - 1))))
       ) {
         this._stringCharStack.push(currentChar);
       } else if (currentChar === CHARS.CLOSE_BRACE && lastStringCharOnStack === CHARS.OPEN_BRACE) {
