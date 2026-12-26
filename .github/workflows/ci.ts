@@ -1,7 +1,7 @@
 import { conditions, expr, job, step, workflow } from "gagen";
 
 const checkout = step({
-  uses: "actions/checkout@v5",
+  uses: "actions/checkout@v7",
 });
 
 const setupDeno = step({
@@ -9,14 +9,14 @@ const setupDeno = step({
 });
 
 const setupNode = step({
-  uses: "actions/setup-node@v5",
+  uses: "actions/setup-node@v7",
   with: {
     "node-version": "22.x",
   },
 });
 
 const setupNodePublish = step({
-  uses: "actions/setup-node@v5",
+  uses: "actions/setup-node@v7",
   with: {
     "node-version": "22.x",
     "registry-url": "https://registry.npmjs.org",
