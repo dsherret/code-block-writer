@@ -285,11 +285,14 @@ export default class CodeBlockWriter {
   indent(block: () => void): this;
   indent(timesOrBlock: number | (() => void) = 1) {
     if (typeof timesOrBlock === "number") {
-      this._newLineIfNewLineOnNextWrite();
-      return this.write(this._indentationText.repeat(timesOrBlock));
+      const text = this._indentationText.repeat(timesOrBlock);
+      if (text.length === 0) {
+        return this;
+      }
+      return this.write(text);
     } else {
       this._indentBlockInternal(timesOrBlock);
-      if (!this.isLastNewLine()) {
+      if (this.getLength() > 0 && !this.isLastNewLine()) {
         this._newLineOnNextWrite = true;
       }
       return this;
@@ -303,11 +306,14 @@ export default class CodeBlockWriter {
     }
     this._currentIndentation++;
     this._isOnFirstLineOfBlock = true;
-    if (block != null) {
-      block();
+    try {
+      if (block != null) {
+        block();
+      }
+    } finally {
+      this._isOnFirstLineOfBlock = false;
+      this._currentIndentation = Math.max(0, this._currentIndentation - 1);
     }
-    this._isOnFirstLineOfBlock = false;
-    this._currentIndentation = Math.max(0, this._currentIndentation - 1);
   }
 
   /**
@@ -439,8 +445,12 @@ export default class CodeBlockWriter {
    * @param times - Number of times to write a space.
    */
   space(times = 1): this {
+    const text = " ".repeat(times);
+    if (text.length === 0) {
+      return this;
+    }
     this._newLineIfNewLineOnNextWrite();
-    this._writeIndentingNewLines(" ".repeat(times));
+    this._writeIndentingNewLines(text);
     return this;
   }
 
@@ -462,8 +472,12 @@ export default class CodeBlockWriter {
    * @param times - Number of times to write a tab.
    */
   tab(times = 1): this {
+    const text = "\t".repeat(times);
+    if (text.length === 0) {
+      return this;
+    }
     this._newLineIfNewLineOnNextWrite();
-    this._writeIndentingNewLines("\t".repeat(times));
+    this._writeIndentingNewLines(text);
     return this;
   }
 
@@ -539,6 +553,9 @@ export default class CodeBlockWriter {
     const texts = this._texts;
     verifyInput();
 
+    if (text.length === 0) {
+      return this;
+    }
     if (pos === textLength) {
       return this.write(text);
     }
@@ -554,6 +571,9 @@ export default class CodeBlockWriter {
       }
       if (pos > textLength) {
         throw new Error(`Provided position of '${pos}' was greater than the text length of '${textLength}'.`);
+      }
+      if (Number.isNaN(pos)) {
+        throw new Error("Provided position cannot be NaN.");
       }
     }
 
@@ -697,6 +717,12 @@ export default class CodeBlockWriter {
    */
   endsWith(text: string): boolean {
     const length = this._length;
+    if (text.length === 0) {
+      return true;
+    }
+    if (text.length > length) {
+      return false;
+    }
     return this.iterateLastCharCodes((charCode, index) => {
       const offset = length - index;
       const textIndex = text.length - offset;
@@ -1135,6 +1161,9 @@ export default class CodeBlockWriter {
   /** @internal */
   private _getIndentationLevelFromArg(countOrText: string | number) {
     if (typeof countOrText === "number") {
+      if (!Number.isFinite(countOrText)) {
+        throw new Error("Passed in indentation level should be a finite number.");
+      }
       if (countOrText < 0) {
         throw new Error("Passed in indentation level should be greater than or equal to 0.");
       }
