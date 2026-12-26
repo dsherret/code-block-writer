@@ -275,7 +275,8 @@ export default class CodeBlockWriter {
   }
 
   /**
-   * Indents the code one level for the current line.
+   * Indents the code the specified number of times for the current line.
+   * @param times - Number of times to indent (defaults to 1).
    */
   indent(times?: number): this;
   /**
@@ -352,7 +353,7 @@ export default class CodeBlockWriter {
   }
 
   /**
-   * Writes a newline if the last line was not a newline.
+   * Writes a newline if the last written text was not a newline.
    */
   newLineIfLastNot(): this {
     this._newLineIfNewLineOnNextWrite();
@@ -749,7 +750,7 @@ export default class CodeBlockWriter {
    * undefined value is returned from the action. The returned value is then returned by the method.
    *
    * @remarks It is much more efficient to use this method rather than `#toString()` since `#toString()`
-   * will combine the internal array into a string. Additionally, this is slightly more efficient that
+   * will combine the internal array into a string. Additionally, this is slightly more efficient than
    * `iterateLastChars` as this won't allocate a string per character.
    */
   iterateLastCharCodes<T>(action: (charCode: number, index: number) => T | undefined): T | undefined {
