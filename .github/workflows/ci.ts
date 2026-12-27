@@ -1,4 +1,4 @@
-import { conditions, expr, job, step, workflow } from "gagen";
+import { conditions, job, step, workflow } from "gagen";
 
 const checkout = step({
   uses: "actions/checkout@v7",
@@ -11,15 +11,7 @@ const setupDeno = step({
 const setupNode = step({
   uses: "actions/setup-node@v7",
   with: {
-    "node-version": "22.x",
-  },
-});
-
-const setupNodePublish = step({
-  uses: "actions/setup-node@v7",
-  with: {
-    "node-version": "22.x",
-    "registry-url": "https://registry.npmjs.org",
+    "node-version": "26.x",
   },
 });
 
@@ -59,7 +51,7 @@ const getTagVersion = step({
   outputs: ["TAG_VERSION"],
 });
 
-const npmBuildPublish = step.dependsOn(checkout, setupDeno, getTagVersion, setupNodePublish)({
+const npmBuildPublish = step.dependsOn(checkout, setupDeno, getTagVersion, setupNode)({
   name: "npm build",
   env: {
     TAG_VERSION: getTagVersion.outputs.TAG_VERSION,
@@ -74,9 +66,6 @@ const jsrPublish = step.dependsOn(checkout, setupDeno).comesAfter(npmBuildPublis
 
 const npmPublish = step.dependsOn(npmBuildPublish).comesAfter(jsrPublish)({
   name: "npm publish",
-  env: {
-    NODE_AUTH_TOKEN: expr("secrets.NPM_TOKEN"),
-  },
   run: [
     "cd npm",
     "npm publish",
