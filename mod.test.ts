@@ -2886,4 +2886,165 @@ describe("chunk boundaries and optimization edge cases", () => {
     expect(() => writer.indent(Infinity)).to.throw(RangeError);
     expect(writer.toString()).to.equal("");
   });
+
+  it("should handle endsWith without fragmenting chunks and unsafeInsert(0) on small writers", () => {
+    const interleaved = new CodeBlockWriter();
+    for (let i = 0; i < 600; i++) {
+      interleaved.write("identifier").spaceIfLastNot().write("=");
+      expect(interleaved.endsWith("identifier =")).to.equal(true);
+      expect(interleaved.endsWith("=\nidentifier =")).to.equal(i > 0);
+      expect(interleaved.endsWith("nope")).to.equal(false);
+      interleaved.newLine();
+    }
+    expect(interleaved.toString().endsWith("identifier =\n")).to.equal(true);
+
+    const prependSmall = new CodeBlockWriter();
+    prependSmall.write("world");
+    prependSmall.unsafeInsert(0, "hello ");
+    expect(prependSmall.endsWith("hello world")).to.equal(true);
+    expect(prependSmall.toString()).to.equal("hello world");
+
+    const prependOverChunk = new CodeBlockWriter();
+    prependOverChunk.write("tail");
+    prependOverChunk.unsafeInsert(0, "a".repeat(4100));
+    expect(prependOverChunk.endsWith("aaatail")).to.equal(true);
+    expect(prependOverChunk.toString()).to.equal("a".repeat(4100) + "tail");
+
+    const prependNewLineOnNewLine = new CodeBlockWriter();
+    prependNewLineOnNewLine.write("\n").unsafeInsert(0, "\n");
+    expect(prependNewLineOnNewLine.isLastBlankLine()).to.equal(true);
+
+    const repeatedPrepend = new CodeBlockWriter();
+    repeatedPrepend.write("body\n");
+    for (let i = 0; i < 40; i++) {
+      repeatedPrepend.unsafeInsert(0, "import x;\n");
+    }
+    expect(repeatedPrepend.isLastNewLine()).to.equal(true);
+    expect(repeatedPrepend.isLastBlankLine()).to.equal(false);
+    expect(repeatedPrepend.toString()).to.equal("import x;\n".repeat(40) + "body\n");
+  });
+
+  it("should handle plain multiline fast paths, block() state fallbacks, and blankLine() fast paths", () => {
+    const indentZero = new CodeBlockWriter();
+    indentZero.write("a\nb\n\nc\n");
+    expect(indentZero.isLastNewLine()).to.equal(true);
+    expect(indentZero.isLastBlankLine()).to.equal(false);
+    indentZero.write("\n");
+    expect(indentZero.isLastBlankLine()).to.equal(true);
+    expect(indentZero.toString()).to.equal("a\nb\n\nc\n\n");
+
+    const indentZeroDouble = new CodeBlockWriter();
+    indentZeroDouble.write("a\n\n");
+    expect(indentZeroDouble.isLastBlankLine()).to.equal(true);
+
+    const indentedCrlf = new CodeBlockWriter({ newLine: "\r\n", indentNumberOfSpaces: 20 });
+    indentedCrlf.block(() => {
+      indentedCrlf.write("a\n\nb\r\nc\rd");
+    });
+    const pad = " ".repeat(20);
+    expect(indentedCrlf.toString()).to.equal(`{\r\n${pad}a\r\n\r\n${pad}b\r\n${pad}c\rd\r\n}`);
+
+    const blockEndsInComment = new CodeBlockWriter();
+    blockEndsInComment.write("fn()").block(() => {
+      blockEndsInComment.write("// open line comment");
+    });
+    expect(blockEndsInComment.isInComment()).to.equal(false);
+    expect(blockEndsInComment.toString()).to.equal("fn() {\n    // open line comment\n}");
+
+    const blockEndsInTemplate = new CodeBlockWriter();
+    blockEndsInTemplate.write("fn()").block(() => {
+      blockEndsInTemplate.write("`unclosed");
+    });
+    expect(blockEndsInTemplate.isInString()).to.equal(true);
+    expect(blockEndsInTemplate.toString()).to.equal("fn() {\n    `unclosed\n}");
+
+    const blankFast = new CodeBlockWriter({ newLine: "\r\n" });
+    blankFast.write("a").blankLine().write("b").newLine().blankLine();
+    expect(blankFast.isLastBlankLine()).to.equal(true);
+    expect(blankFast.toString()).to.equal("a\r\n\r\nb\r\n\r\n");
+  });
+
+  it("should handle long template spans, indented JSDoc, and all 15 regex-preceding keywords", () => {
+    const longTemplate = new CodeBlockWriter();
+    longTemplate.write("const s = `0123456789abcdef\\`\\${notSpan}\\\\${'inner' + `${1 + 2}`}0123456789abcdef`;");
+    expect(longTemplate.isInString()).to.equal(false);
+
+    const splitDollarLong = new CodeBlockWriter();
+    splitDollarLong.write("`0123456789abcdef\\").write("${notSpan}0123456789abcdef`");
+    expect(splitDollarLong.isInString()).to.equal(false);
+
+    const indentedBofComment = new CodeBlockWriter();
+    indentedBofComment.setIndentationLevel(1).write("/* c */ /'a/;");
+    expect(indentedBofComment.isInString()).to.equal(false);
+
+    const indentedJsdocRegex = new CodeBlockWriter();
+    indentedJsdocRegex.block(() => {
+      indentedJsdocRegex.writeLine("/**");
+      indentedJsdocRegex.writeLine(" * Doc.");
+      indentedJsdocRegex.writeLine(" */");
+      indentedJsdocRegex.writeLine("const r = /'a/;");
+    });
+    expect(indentedJsdocRegex.isInString()).to.equal(false);
+
+    const keywords = ["void", "yield", "else", "case", "delete", "typeof", "of", "instanceof", "return", "in", "do", "await", "default", "new", "throw"];
+    for (const kw of keywords) {
+      expect(new CodeBlockWriter().write(`${kw} /'a/;`).isInString()).to.equal(false, `keyword ${kw}`);
+      expect(new CodeBlockWriter().write(`x${kw} / 2 + 'px`).isInString()).to.equal(true, `prefixed ${kw}`);
+    }
+    for (const ident of ["totalAmount", "basePrice", "avoid", "cof", "win", "todo", "knew"]) {
+      expect(new CodeBlockWriter().write(`const x = ${ident} / 2 + 'px`).isInString()).to.equal(true, `ident ${ident}`);
+    }
+
+    // split-write keyword matching through cross-chunk and startIdx === 0 boundaries
+    expect(new CodeBlockWriter().write("re").write("turn /'a/;").isInString()).to.equal(false);
+    expect(new CodeBlockWriter().write("x").write("return / 2 + 'px").isInString()).to.equal(true);
+    expect(new CodeBlockWriter().write("α").write("return / 2 + 'px").isInString()).to.equal(true);
+    expect(new CodeBlockWriter().write("instance").write("of /'a/;").isInString()).to.equal(false);
+
+    // writeLine("// ...") fast path: _lineCommentEndPos and hangingIndentUnlessBlock
+    const unindentedCommentDot = new CodeBlockWriter();
+    unindentedCommentDot.writeLine("// comment.").write("return /'a/;");
+    expect(unindentedCommentDot.isInString()).to.equal(false);
+
+    const indentedCommentDot = new CodeBlockWriter();
+    indentedCommentDot.block(() => {
+      indentedCommentDot.writeLine("// comment.");
+      indentedCommentDot.writeLine("return /'a/;");
+    });
+    expect(indentedCommentDot.isInString()).to.equal(false);
+
+    const hangingCommentBrace = new CodeBlockWriter();
+    hangingCommentBrace.hangingIndentUnlessBlock(() => {
+      hangingCommentBrace.writeLine("// {\r");
+      hangingCommentBrace.write("a");
+    });
+    expect(hangingCommentBrace.toString()).to.equal("// {\r\na");
+
+    // writeLine CR edge cases
+    const writeLineCr = new CodeBlockWriter();
+    writeLineCr.writeLine("a").writeLine("\r");
+    expect(writeLineCr.isLastBlankLine()).to.equal(true);
+
+    const hangingBraceCr = new CodeBlockWriter();
+    hangingBraceCr.hangingIndentUnlessBlock(() => {
+      hangingBraceCr.writeLine("{\r");
+      hangingBraceCr.write("a");
+    });
+    expect(hangingBraceCr.toString()).to.equal("{\r\na");
+
+    // block(), inlineBlock(), and multiline quote() inside template span `${...}`
+    const templateBlockAndQuote = new CodeBlockWriter();
+    templateBlockAndQuote.write("`${").inlineBlock(() => {
+      templateBlockAndQuote.quote("a\nb");
+    }).write("}`");
+    expect(templateBlockAndQuote.isInString()).to.equal(false);
+    expect(templateBlockAndQuote.toString()).to.equal("`${{\n    \"a\\n\\\nb\"\n}}`");
+
+    const templateCrlfQuote = new CodeBlockWriter({ newLine: "\r\n" });
+    templateCrlfQuote.write("`${").block(() => {
+      templateCrlfQuote.quote("a\nb");
+    }).write("}`");
+    expect(templateCrlfQuote.isInString()).to.equal(false);
+    expect(templateCrlfQuote.toString()).to.equal("`${ {\r\n    \"a\\n\\\r\nb\"\r\n}\r\n}`");
+  });
 });

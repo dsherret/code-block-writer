@@ -1,19 +1,19 @@
-import { escapeForWithinString, getStringFromStrOrFunc } from "./utils/string_utils.ts";
+import { escapeForWithinString, getLastEscapedFirstNewLineIndex, getStringFromStrOrFunc } from "./utils/string_utils.ts";
 
-/** @internal */
-enum CommentChar {
-  Line,
-  Star,
-  StarJustOpened,
-}
-
-/** @internal */
-enum PendingSlash {
-  None,
-  NonRegex,
-  Regex,
-  RegexExceptGreaterThan,
-}
+// lexer state values packed into a single Smi field
+const STATE_TOP_LEVEL = 0;
+const STATE_TEMPLATE_EXPR = 1;
+const STATE_DOUBLE_QUOTE = 2;
+const STATE_SINGLE_QUOTE = 3;
+const STATE_TEMPLATE_STRING = 4;
+const STATE_LINE_COMMENT = 5;
+const STATE_BLOCK_COMMENT = 6;
+const STATE_BLOCK_COMMENT_JUST_OPENED = 7;
+const STATE_REGEX = 8;
+const STATE_REGEX_CHAR_CLASS = 9;
+const STATE_PENDING_SLASH_NON_REGEX = 10;
+const STATE_PENDING_SLASH_REGEX = 11;
+const STATE_PENDING_SLASH_REGEX_EXCEPT_GT = 12;
 
 /**
  * Options for the writer.
@@ -59,11 +59,19 @@ const CHARS = {
   SPACE: " ".charCodeAt(0),
   TAB: "\t".charCodeAt(0),
 };
+
 const IS_TOP_LEVEL_CHAR = new Uint8Array(CHARS.BACK_TICK + 1);
 IS_TOP_LEVEL_CHAR[CHARS.FORWARD_SLASH] = 1;
 IS_TOP_LEVEL_CHAR[CHARS.DOUBLE_QUOTE] = 1;
 IS_TOP_LEVEL_CHAR[CHARS.SINGLE_QUOTE] = 1;
 IS_TOP_LEVEL_CHAR[CHARS.BACK_TICK] = 1;
+
+const IS_TOP_LEVEL_OR_NL = new Uint8Array(CHARS.BACK_TICK + 1);
+IS_TOP_LEVEL_OR_NL[CHARS.NEW_LINE] = 1;
+IS_TOP_LEVEL_OR_NL[CHARS.FORWARD_SLASH] = 1;
+IS_TOP_LEVEL_OR_NL[CHARS.DOUBLE_QUOTE] = 1;
+IS_TOP_LEVEL_OR_NL[CHARS.SINGLE_QUOTE] = 1;
+IS_TOP_LEVEL_OR_NL[CHARS.BACK_TICK] = 1;
 
 const IS_TEMPLATE_EXPR_CHAR = new Uint8Array(CHARS.CLOSE_BRACE + 1);
 IS_TEMPLATE_EXPR_CHAR[CHARS.FORWARD_SLASH] = 1;
@@ -73,13 +81,22 @@ IS_TEMPLATE_EXPR_CHAR[CHARS.BACK_TICK] = 1;
 IS_TEMPLATE_EXPR_CHAR[CHARS.OPEN_BRACE] = 1;
 IS_TEMPLATE_EXPR_CHAR[CHARS.CLOSE_BRACE] = 1;
 
-const TOP_LEVEL_CHAR_RE = /["'`/]/;
-const TOP_LEVEL_RE_MIN_LENGTH = 32;
+const TOP_LEVEL_CHAR_RE_G = /["'`/]/g;
+const TOP_LEVEL_OR_NL_RE_G = /["'`/\n]/g;
+const TEMPLATE_EXPR_RE_G = /["'`/{}]/g;
+const TEMPLATE_STRING_RE_G = /`|\$\{/g;
+const PLAIN_MULTILINE_RE = /["'`/]/;
+const RE_SCAN_MIN_LENGTH = 16;
 const MAX_CHUNK_LENGTH = 4096;
+const FLATTEN_FLUSH_THRESHOLD = 256;
 const INDENT_CACHE_MAX_LEVEL = 32;
+const MAX_CACHED_SPACE_INDENT_WIDTH = 16;
 const SPACE_2_INDENT_CACHE = createIndentCache("  ");
 const SPACE_4_INDENT_CACHE = createIndentCache("    ");
 const TAB_INDENT_CACHE = createIndentCache("\t");
+const SPACE_INDENT_CACHES: (string[] | undefined)[] = [];
+SPACE_INDENT_CACHES[2] = SPACE_2_INDENT_CACHE;
+SPACE_INDENT_CACHES[4] = SPACE_4_INDENT_CACHE;
 
 /**
  * Code writer that assists with formatting and visualizing blocks of JavaScript or TypeScript code.
@@ -90,19 +107,29 @@ export default class CodeBlockWriter {
   /** @internal */
   private readonly _indentationCache: string[] | undefined;
   /** @internal */
+  private readonly _indentCharCode: number;
+  /** @internal */
   private readonly _newLine: "\n" | "\r\n";
+  /** @internal */
+  private readonly _doubleNewLine: string;
+  /** @internal */
+  private readonly _openBlockNewLine: string;
+  /** @internal */
+  private readonly _spaceOpenBlockNewLine: string;
   /** @internal */
   private readonly _useTabs: boolean;
   /** @internal */
   private readonly _quoteChar: string;
   /** @internal */
+  private readonly _quoteCharCode: number;
+  /** @internal */
   private readonly _indentNumberOfSpaces: number;
   /** @internal */
   private _currentIndentation = 0;
   /** @internal */
-  private _queuedIndentation: number | undefined = undefined;
+  private _queuedIndentation = -1;
   /** @internal */
-  private _queuedOnlyIfNotBlock: true | undefined = undefined;
+  private _queuedOnlyIfNotBlock = false;
   /** @internal */
   private _skipDequeueOnDeferredNewLine = false;
   /** @internal */
@@ -110,27 +137,23 @@ export default class CodeBlockWriter {
   /** @internal */
   private _length = 0;
   /** @internal */
-  private _lastCharCode: number | undefined = undefined;
+  private _lastCharCode = -1;
   /** @internal */
   private _trailingNewLines = 0;
   /** @internal */
   private _newLineOnNextWrite = false;
   /** @internal */
-  private _currentCommentChar: CommentChar | undefined = undefined;
+  private _state = STATE_TOP_LEVEL;
   /** @internal */
-  private _stringCharStack: number[] | undefined = undefined;
+  private _templateBraceDepthStack: number[] | undefined = undefined;
   /** @internal */
-  private _isInRegEx = false;
-  /** @internal */
-  private _isInRegExCharClass = false;
-  /** @internal */
-  private _pendingSlash = PendingSlash.None;
-  /** @internal */
-  private _blockCommentSlashKind = PendingSlash.None;
+  private _blockCommentSlashKind = STATE_PENDING_SLASH_NON_REGEX;
   /** @internal */
   private _blockCommentEndPos = -1;
   /** @internal */
   private _lineCommentEndPos = -1;
+  /** @internal */
+  private _lineStartIndentLength = 0;
   /** @internal */
   private _isOnFirstLineOfBlock = true;
   // accumulate small writes into a bounded chunk before pushing to _texts so small writers
@@ -145,18 +168,52 @@ export default class CodeBlockWriter {
    * @param opts - Options for the writer.
    */
   constructor(opts?: Partial<Options>) {
-    this._newLine = opts?.newLine || "\n";
-    this._useTabs = opts?.useTabs || false;
-    const indentNumberOfSpaces = opts?.indentNumberOfSpaces;
-    if (indentNumberOfSpaces !== undefined && (!Number.isInteger(indentNumberOfSpaces) || indentNumberOfSpaces < 0)) {
-      throw new Error("Passed in indentNumberOfSpaces should be a non-negative integer.");
+    if (opts === undefined) {
+      this._newLine = "\n";
+      this._doubleNewLine = "\n\n";
+      this._openBlockNewLine = "{\n";
+      this._spaceOpenBlockNewLine = " {\n";
+      this._useTabs = false;
+      this._indentNumberOfSpaces = 4;
+      this._indentationCache = SPACE_4_INDENT_CACHE;
+      this._indentationText = "    ";
+      this._indentCharCode = CHARS.SPACE;
+      this._quoteChar = `"`;
+      this._quoteCharCode = CHARS.DOUBLE_QUOTE;
+    } else {
+      const newLine = opts.newLine || "\n";
+      this._newLine = newLine;
+      if (newLine === "\n") {
+        this._doubleNewLine = "\n\n";
+        this._openBlockNewLine = "{\n";
+        this._spaceOpenBlockNewLine = " {\n";
+      } else {
+        this._doubleNewLine = newLine + newLine;
+        this._openBlockNewLine = "{" + newLine;
+        this._spaceOpenBlockNewLine = " {" + newLine;
+      }
+      const useTabs = opts.useTabs || false;
+      this._useTabs = useTabs;
+      const indentNumberOfSpaces = opts.indentNumberOfSpaces;
+      if (indentNumberOfSpaces !== undefined && (!Number.isInteger(indentNumberOfSpaces) || indentNumberOfSpaces < 0)) {
+        throw new Error("Passed in indentNumberOfSpaces should be a non-negative integer.");
+      }
+      const spaces = indentNumberOfSpaces || 4;
+      this._indentNumberOfSpaces = spaces;
+      const cache = getSharedIndentCache(useTabs, spaces);
+      this._indentationCache = cache;
+      this._indentationText = cache !== undefined
+        ? cache[1]
+        : getIndentationText(useTabs, spaces);
+      this._indentCharCode = useTabs ? CHARS.TAB : CHARS.SPACE;
+      if (opts.useSingleQuote) {
+        this._quoteChar = "'";
+        this._quoteCharCode = CHARS.SINGLE_QUOTE;
+      } else {
+        this._quoteChar = `"`;
+        this._quoteCharCode = CHARS.DOUBLE_QUOTE;
+      }
     }
-    this._indentNumberOfSpaces = indentNumberOfSpaces || 4;
-    this._indentationCache = getSharedIndentCache(this._useTabs, this._indentNumberOfSpaces);
-    this._indentationText = this._indentationCache != null
-      ? this._indentationCache[1]
-      : getIndentationText(this._useTabs, this._indentNumberOfSpaces);
-    this._quoteChar = opts?.useSingleQuote ? "'" : `"`;
   }
 
   /**
@@ -167,7 +224,7 @@ export default class CodeBlockWriter {
       indentNumberOfSpaces: this._indentNumberOfSpaces,
       newLine: this._newLine,
       useTabs: this._useTabs,
-      useSingleQuote: this._quoteChar === "'",
+      useSingleQuote: this._quoteCharCode === CHARS.SINGLE_QUOTE,
     };
   }
 
@@ -187,7 +244,7 @@ export default class CodeBlockWriter {
     const indentationLevel = this._getIndentationLevelFromArg(countOrText);
     this._applyQueuedIndentationForPendingDeferredNewLine();
     this._queuedIndentation = indentationLevel;
-    this._queuedOnlyIfNotBlock = undefined;
+    this._queuedOnlyIfNotBlock = false;
     this._skipDequeueOnDeferredNewLine = this._newLineOnNextWrite;
     return this;
   }
@@ -197,17 +254,17 @@ export default class CodeBlockWriter {
    * @param action - Action to perform with hanging indentation.
    */
   hangingIndent(action: () => void): this {
-    if (this._queuedIndentation === undefined) {
+    if (this._queuedIndentation === -1) {
       const prevIndentation = this._currentIndentation;
       this._queuedIndentation = prevIndentation + 1;
-      this._queuedOnlyIfNotBlock = undefined;
+      this._queuedOnlyIfNotBlock = false;
       this._skipDequeueOnDeferredNewLine = this._newLineOnNextWrite;
       try {
         action();
       } finally {
         this._currentIndentation = prevIndentation;
-        this._queuedIndentation = undefined;
-        this._queuedOnlyIfNotBlock = undefined;
+        this._queuedIndentation = -1;
+        this._queuedOnlyIfNotBlock = false;
         this._skipDequeueOnDeferredNewLine = false;
       }
       return this;
@@ -223,7 +280,7 @@ export default class CodeBlockWriter {
    * @param action - Action to perform with hanging indentation unless a block is written.
    */
   hangingIndentUnlessBlock(action: () => void): this {
-    if (this._queuedIndentation === undefined) {
+    if (this._queuedIndentation === -1) {
       const prevIndentation = this._currentIndentation;
       this._queuedIndentation = prevIndentation + 1;
       this._queuedOnlyIfNotBlock = true;
@@ -232,8 +289,8 @@ export default class CodeBlockWriter {
         action();
       } finally {
         this._currentIndentation = prevIndentation;
-        this._queuedIndentation = undefined;
-        this._queuedOnlyIfNotBlock = undefined;
+        this._queuedIndentation = -1;
+        this._queuedOnlyIfNotBlock = false;
         this._skipDequeueOnDeferredNewLine = false;
       }
       return this;
@@ -259,8 +316,8 @@ export default class CodeBlockWriter {
   setIndentationLevel(countOrText: string | number): this;
   setIndentationLevel(countOrText: string | number) {
     this._currentIndentation = this._getIndentationLevelFromArg(countOrText);
-    this._queuedIndentation = undefined;
-    this._queuedOnlyIfNotBlock = undefined;
+    this._queuedIndentation = -1;
+    this._queuedOnlyIfNotBlock = false;
     this._skipDequeueOnDeferredNewLine = false;
     return this;
   }
@@ -281,7 +338,7 @@ export default class CodeBlockWriter {
    */
   withIndentationLevel(whitespaceText: string, action: () => void): this;
   withIndentationLevel(countOrText: string | number, action: () => void) {
-    if (this._queuedIndentation === undefined) {
+    if (this._queuedIndentation === -1) {
       const nextIndentation = this._getIndentationLevelFromArg(countOrText);
       const prevIndentation = this._currentIndentation;
       this._currentIndentation = nextIndentation;
@@ -289,8 +346,8 @@ export default class CodeBlockWriter {
         action();
       } finally {
         this._currentIndentation = prevIndentation;
-        this._queuedIndentation = undefined;
-        this._queuedOnlyIfNotBlock = undefined;
+        this._queuedIndentation = -1;
+        this._queuedOnlyIfNotBlock = false;
         this._skipDequeueOnDeferredNewLine = false;
       }
       return this;
@@ -302,7 +359,7 @@ export default class CodeBlockWriter {
   private _withResetIndentation(setStateAction: () => void, writeAction: () => void) {
     const previousState = this._getIndentationState();
     setStateAction();
-    const trackSavedState = previousState.queued != null;
+    const trackSavedState = previousState.queued !== -1;
     if (trackSavedState) {
       (this._savedIndentationStates ??= []).push(previousState);
     }
@@ -329,8 +386,21 @@ export default class CodeBlockWriter {
    * @param block - Write using the writer within this block.
    */
   block(block?: () => void): this {
+    if (this._state === STATE_TOP_LEVEL) {
+      this._newLineIfNewLineOnNextWrite();
+      this._writeOpenBlock(/* addLeadingSpace */ true);
+      this._runIndentedBlockBody(block);
+      if (this._state === STATE_TOP_LEVEL) {
+        this._writeCloseBlock();
+      } else {
+        this.newLineIfLastNot().write("}");
+      }
+      this._newLineOnNextWrite = true;
+      return this;
+    }
+
     this._newLineIfNewLineOnNextWrite();
-    if (this.getLength() > 0 && !this.isLastNewLine()) {
+    if (this._length > 0 && this._lastCharCode !== CHARS.NEW_LINE) {
       this.spaceIfLastNot();
     }
     this.inlineBlock(block);
@@ -343,6 +413,18 @@ export default class CodeBlockWriter {
    * @param block - Write using the writer within this block.
    */
   inlineBlock(block?: () => void): this {
+    if (this._state === STATE_TOP_LEVEL) {
+      this._newLineIfNewLineOnNextWrite();
+      this._writeOpenBlock(/* addLeadingSpace */ false);
+      this._runIndentedBlockBody(block);
+      if (this._state === STATE_TOP_LEVEL) {
+        this._writeCloseBlock();
+      } else {
+        this.newLineIfLastNot().write("}");
+      }
+      return this;
+    }
+
     this._newLineIfNewLineOnNextWrite();
     this.write("{");
     this._indentBlockInternal(block);
@@ -370,10 +452,10 @@ export default class CodeBlockWriter {
       if (text.length === 0) {
         return this;
       }
-      return this._writeSpacesOrTabs(text);
+      return this._writeSpacesOrTabs(text, this._indentCharCode);
     } else {
       this._indentBlockInternal(timesOrBlock);
-      if (this._length > 0 && !this.isLastNewLine()) {
+      if (this._length > 0 && this._lastCharCode !== CHARS.NEW_LINE) {
         this._newLineOnNextWrite = true;
       }
       return this;
@@ -385,16 +467,7 @@ export default class CodeBlockWriter {
     if (this._length > 0) {
       this.newLineIfLastNot();
     }
-    this._currentIndentation++;
-    this._isOnFirstLineOfBlock = true;
-    try {
-      if (block != null) {
-        block();
-      }
-    } finally {
-      this._isOnFirstLineOfBlock = false;
-      this._currentIndentation = Math.max(0, this._currentIndentation - 1);
-    }
+    this._runIndentedBlockBody(block);
   }
 
   /**
@@ -422,8 +495,85 @@ export default class CodeBlockWriter {
    * @param text - String to write.
    */
   writeLine(text: string): this {
+    const len = text ? text.length : 0;
+    if (this._state === STATE_TOP_LEVEL && len > 0) {
+      const hitIndex = findTopLevelOrNewLine(text);
+      if (hitIndex === -1) {
+        if (this._newLineOnNextWrite) {
+          this._newLineOnNextWrite = false;
+          this._baseWriteNewline(/* isDeferredNewLine */ true);
+        } else if (this._lastCharCode !== CHARS.NEW_LINE && this._lastCharCode !== -1) {
+          this._baseWriteNewline();
+        }
+        const indent = this._getCurrentIndentText();
+        const lastChar = text.charCodeAt(len - 1);
+        if (indent.length > 0 || lastChar !== CHARS.CARRIAGE_RETURN) {
+          this._trailingNewLines = 1;
+        } else {
+          if (len > 1) {
+            this._updateTrailingNewLinesForCr(text);
+          }
+          if (this._trailingNewLines < 2) {
+            this._trailingNewLines++;
+          }
+        }
+        const newLine = this._newLine;
+        this._currentText += indent.length === 0 ? text + newLine : indent + text + newLine;
+        this._length += indent.length + len + newLine.length;
+        this._lastCharCode = CHARS.NEW_LINE;
+        this._isOnFirstLineOfBlock = false;
+        if (this._currentText.length >= MAX_CHUNK_LENGTH) {
+          this._flushCurrentText();
+        }
+        if (this._queuedIndentation !== -1 || (this._savedIndentationStates !== undefined && this._savedIndentationStates.length > 0)) {
+          this._dequeueQueuedIndentation(false, lastChar);
+        }
+        return this;
+      }
+
+      if (this._newLineOnNextWrite) {
+        this._newLineOnNextWrite = false;
+        this._baseWriteNewline(/* isDeferredNewLine */ true);
+      } else if (this._lastCharCode !== CHARS.NEW_LINE && this._lastCharCode !== -1) {
+        this._baseWriteNewline();
+      }
+      if (text.charCodeAt(hitIndex) === CHARS.NEW_LINE) {
+        this._writeIndentingNewLinesFrom(text, hitIndex);
+      } else {
+        const newlineIndex = text.indexOf("\n", hitIndex + 1);
+        if (newlineIndex === -1) {
+          if (
+            hitIndex === 0 && len >= 2
+            && text.charCodeAt(0) === CHARS.FORWARD_SLASH
+            && text.charCodeAt(1) === CHARS.FORWARD_SLASH
+          ) {
+            const indent = this._getCurrentIndentText();
+            const newLine = this._newLine;
+            this._lineCommentEndPos = this._length + indent.length + len - 1;
+            this._currentText += indent.length === 0 ? text + newLine : indent + text + newLine;
+            this._length += indent.length + len + newLine.length;
+            this._lastCharCode = CHARS.NEW_LINE;
+            this._trailingNewLines = 1;
+            this._isOnFirstLineOfBlock = false;
+            if (this._currentText.length >= MAX_CHUNK_LENGTH) {
+              this._flushCurrentText();
+            }
+            if (this._queuedIndentation !== -1 || (this._savedIndentationStates !== undefined && this._savedIndentationStates.length > 0)) {
+              this._dequeueQueuedIndentation(false, text.charCodeAt(len - 1));
+            }
+            return this;
+          }
+          this._writeIndividualFrom(text, hitIndex);
+        } else {
+          this._writeIndentingNewLinesFrom(text, newlineIndex, /* knownHasSpecialChar */ true);
+        }
+      }
+      this._baseWriteNewline();
+      return this;
+    }
+
     this._newLineIfNewLineOnNextWrite();
-    if (this._lastCharCode !== undefined && this._lastCharCode !== CHARS.NEW_LINE) {
+    if (this._lastCharCode !== -1 && this._lastCharCode !== CHARS.NEW_LINE) {
       this._baseWriteNewline();
     }
     this._writeIndentingNewLines(text);
@@ -436,10 +586,14 @@ export default class CodeBlockWriter {
    * Writes a newline if the last written text was not a newline.
    */
   newLineIfLastNot(): this {
-    this._newLineIfNewLineOnNextWrite();
+    if (this._newLineOnNextWrite) {
+      this._newLineOnNextWrite = false;
+      this._baseWriteNewline(/* isDeferredNewLine */ true);
+      return this;
+    }
 
-    if (!this.isLastNewLine()) {
-      this.newLine();
+    if (this._lastCharCode !== CHARS.NEW_LINE) {
+      this._baseWriteNewline();
     }
 
     return this;
@@ -449,7 +603,7 @@ export default class CodeBlockWriter {
    * Writes a blank line if the last written text was not a blank line.
    */
   blankLineIfLastNot(): this {
-    if (!this.isLastBlankLine()) {
+    if (this._trailingNewLines < 2) {
       this.blankLine();
     }
     return this;
@@ -470,6 +624,23 @@ export default class CodeBlockWriter {
    * Writes a blank line.
    */
   blankLine(): this {
+    if (
+      !this._newLineOnNextWrite
+      && this._state === STATE_TOP_LEVEL
+      && this._queuedIndentation === -1
+      && (this._savedIndentationStates === undefined || this._savedIndentationStates.length === 0)
+    ) {
+      const text = this._lastCharCode !== CHARS.NEW_LINE ? this._doubleNewLine : this._newLine;
+      this._currentText += text;
+      this._length += text.length;
+      this._lastCharCode = CHARS.NEW_LINE;
+      this._trailingNewLines = 2;
+      this._isOnFirstLineOfBlock = false;
+      if (this._currentText.length >= MAX_CHUNK_LENGTH) {
+        this._flushCurrentText();
+      }
+      return this;
+    }
     return this.newLineIfLastNot().newLine();
   }
 
@@ -509,39 +680,34 @@ export default class CodeBlockWriter {
       return this;
     }
 
-    const escaped = escapeForWithinString(text, this._quoteChar);
     const quoteChar = this._quoteChar;
-    if (
-      (this._stringCharStack === undefined || this._stringCharStack.length === 0)
-      && this._currentCommentChar === undefined
-      && !this._isInRegEx
-      && this._pendingSlash === PendingSlash.None
-      && this._lastCharCode !== CHARS.BACK_SLASH
-    ) {
-      if (this._lastCharCode === undefined || this._lastCharCode === CHARS.NEW_LINE) {
-        this._writeIndentation();
-      }
+    const escaped = escapeForWithinString(text, quoteChar);
+    if (this._state <= STATE_TEMPLATE_EXPR && this._lastCharCode !== CHARS.BACK_SLASH) {
+      const indent = (this._lastCharCode === -1 || this._lastCharCode === CHARS.NEW_LINE)
+        ? this._getCurrentIndentText()
+        : "";
       if (escaped === text) {
-        this._internalWrite(quoteChar + escaped + quoteChar);
+        this._appendQuotedInline(indent, quoteChar, escaped);
+        return this;
+      }
+      let newlineIndex = getLastEscapedFirstNewLineIndex();
+      if (newlineIndex === -1) {
+        this._appendQuotedInline(indent, quoteChar, escaped);
         return this;
       }
       if (
         this._newLine === "\n"
-        && this._queuedIndentation === undefined
+        && this._queuedIndentation === -1
         && (this._savedIndentationStates === undefined || this._savedIndentationStates.length === 0)
       ) {
-        if (this._isOnFirstLineOfBlock && escaped.indexOf("\n") !== -1) {
-          this._isOnFirstLineOfBlock = false;
-        }
-        this._internalWrite(quoteChar + escaped + quoteChar);
-        return this;
-      }
-      let newlineIndex = escaped.indexOf("\n");
-      if (newlineIndex === -1) {
-        this._internalWrite(quoteChar + escaped + quoteChar);
+        this._isOnFirstLineOfBlock = false;
+        this._appendQuotedInline(indent, quoteChar, escaped);
         return this;
       }
       // multiline escaped string: continuation lines stay inside the quote (no indentation)
+      if (indent.length > 0) {
+        this._appendSpacesOrTabsRaw(indent, this._indentCharCode);
+      }
       let start = 0;
       this._internalWrite(quoteChar + escaped.slice(0, newlineIndex));
       this._baseWriteNewline();
@@ -555,7 +721,14 @@ export default class CodeBlockWriter {
         start = newlineIndex + 1;
         newlineIndex = escaped.indexOf("\n", start);
       }
-      this._internalWrite(escaped.slice(start) + quoteChar);
+      const tail = escaped.slice(start);
+      this._currentText += tail + quoteChar;
+      this._length += tail.length + 1;
+      this._lastCharCode = this._quoteCharCode;
+      this._trailingNewLines = 0;
+      if (this._currentText.length >= MAX_CHUNK_LENGTH) {
+        this._flushCurrentText();
+      }
       return this;
     }
 
@@ -570,7 +743,7 @@ export default class CodeBlockWriter {
     this._newLineIfNewLineOnNextWrite();
 
     if (this._lastCharCode !== CHARS.SPACE) {
-      this._writeSpacesOrTabs(" ");
+      this._writeSpacesOrTabsNoDeferredNewLine(" ", CHARS.SPACE);
     }
 
     return this;
@@ -582,7 +755,7 @@ export default class CodeBlockWriter {
    */
   space(times = 1): this {
     if (times === 1) {
-      return this._writeSpacesOrTabs(" ");
+      return this._writeSpacesOrTabs(" ", CHARS.SPACE);
     }
     if (times < 0 || !Number.isFinite(times)) {
       throw new RangeError(`Invalid count value: ${times}`);
@@ -591,7 +764,7 @@ export default class CodeBlockWriter {
     if (text.length === 0) {
       return this;
     }
-    return this._writeSpacesOrTabs(text);
+    return this._writeSpacesOrTabs(text, CHARS.SPACE);
   }
 
   /**
@@ -601,7 +774,7 @@ export default class CodeBlockWriter {
     this._newLineIfNewLineOnNextWrite();
 
     if (this._lastCharCode !== CHARS.TAB) {
-      this._writeSpacesOrTabs("\t");
+      this._writeSpacesOrTabsNoDeferredNewLine("\t", CHARS.TAB);
     }
 
     return this;
@@ -613,7 +786,7 @@ export default class CodeBlockWriter {
    */
   tab(times = 1): this {
     if (times === 1) {
-      return this._writeSpacesOrTabs("\t");
+      return this._writeSpacesOrTabs("\t", CHARS.TAB);
     }
     if (times < 0 || !Number.isFinite(times)) {
       throw new RangeError(`Invalid count value: ${times}`);
@@ -622,7 +795,7 @@ export default class CodeBlockWriter {
     if (text.length === 0) {
       return this;
     }
-    return this._writeSpacesOrTabs(text);
+    return this._writeSpacesOrTabs(text, CHARS.TAB);
   }
 
   /**
@@ -650,6 +823,50 @@ export default class CodeBlockWriter {
    * @param text - Text to write.
    */
   write(text: string): this {
+    const len = text ? text.length : 0;
+    if (this._state === STATE_TOP_LEVEL && len > 0) {
+      const hitIndex = findTopLevelOrNewLine(text);
+      if (hitIndex === -1) {
+        this._newLineIfNewLineOnNextWrite();
+        const indent = (this._lastCharCode === -1 || this._lastCharCode === CHARS.NEW_LINE)
+          ? this._getCurrentIndentText()
+          : "";
+        const lastChar = text.charCodeAt(len - 1);
+        if (indent.length === 0) {
+          this._currentText += text;
+          this._length += len;
+          this._lastCharCode = lastChar;
+          if (lastChar !== CHARS.CARRIAGE_RETURN) {
+            this._trailingNewLines = 0;
+          } else if (len > 1) {
+            this._updateTrailingNewLinesForCr(text);
+          }
+        } else {
+          this._currentText += indent + text;
+          this._length += indent.length + len;
+          this._lastCharCode = lastChar;
+          this._trailingNewLines = 0;
+        }
+        if (this._currentText.length >= MAX_CHUNK_LENGTH) {
+          this._flushCurrentText();
+        }
+        return this;
+      }
+
+      this._newLineIfNewLineOnNextWrite();
+      if (text.charCodeAt(hitIndex) === CHARS.NEW_LINE) {
+        this._writeIndentingNewLinesFrom(text, hitIndex);
+      } else {
+        const newlineIndex = text.indexOf("\n", hitIndex + 1);
+        if (newlineIndex === -1) {
+          this._writeIndividualFrom(text, hitIndex);
+        } else {
+          this._writeIndentingNewLinesFrom(text, newlineIndex, /* knownHasSpecialChar */ true);
+        }
+      }
+      return this;
+    }
+
     this._newLineIfNewLineOnNextWrite();
     this._writeIndentingNewLines(text);
     return this;
@@ -659,24 +876,16 @@ export default class CodeBlockWriter {
    * Writes text to exit a comment if in a comment.
    */
   closeComment(): this {
-    const commentChar = this._currentCommentChar;
+    const state = this._state;
 
-    switch (commentChar) {
-      case CommentChar.Line:
-        this.newLine();
-        break;
-      case CommentChar.Star:
-      case CommentChar.StarJustOpened:
-        this._newLineIfNewLineOnNextWrite();
-        if (!this.isLastNewLine()) {
-          this.spaceIfLastNot();
-        }
-        this.write("*/");
-        break;
-      default: {
-        const _assertUndefined: undefined = commentChar;
-        break;
+    if (state === STATE_LINE_COMMENT) {
+      this.newLine();
+    } else if (state === STATE_BLOCK_COMMENT || state === STATE_BLOCK_COMMENT_JUST_OPENED) {
+      this._newLineIfNewLineOnNextWrite();
+      if (this._lastCharCode !== CHARS.NEW_LINE) {
+        this.spaceIfLastNot();
       }
+      this.write("*/");
     }
 
     return this;
@@ -694,34 +903,7 @@ export default class CodeBlockWriter {
    */
   unsafeInsert(pos: number, text: string): this {
     const textLength = this._length;
-    verifyInput();
-
-    if (text.length === 0) {
-      return this;
-    }
-    if (pos === textLength) {
-      return this.write(text);
-    }
-
-    this._flushCurrentText();
-    const texts = this._texts!;
-    updateInternalArray();
-    this._length += text.length;
-    if (pos < this._blockCommentEndPos) {
-      this._blockCommentEndPos += text.length;
-    } else if (pos === this._blockCommentEndPos) {
-      this._blockCommentEndPos = -1;
-    }
-    if (pos <= this._lineCommentEndPos) {
-      this._lineCommentEndPos += text.length;
-    }
-    if (this._lastCharCode === CHARS.NEW_LINE || this._lastCharCode === CHARS.CARRIAGE_RETURN) {
-      this._recomputeTrailingNewLines();
-    }
-
-    return this;
-
-    function verifyInput() {
+    if (!(pos >= 0 && pos <= textLength && Number.isInteger(pos))) {
       if (pos < 0) {
         throw new Error(`Provided position of '${pos}' was less than zero.`);
       }
@@ -731,16 +913,62 @@ export default class CodeBlockWriter {
       if (Number.isNaN(pos)) {
         throw new Error("Provided position cannot be NaN.");
       }
-      if (!Number.isInteger(pos)) {
-        throw new Error(`Provided position of '${pos}' was not an integer.`);
-      }
+      throw new Error(`Provided position of '${pos}' was not an integer.`);
     }
 
-    function updateInternalArray() {
-      const { index, localIndex } = getArrayIndexAndLocalIndex();
+    const insertLen = text.length;
+    if (insertLen === 0) {
+      return this;
+    }
+    if (pos === textLength) {
+      return this.write(text);
+    }
+
+    if (pos === 0 && this._texts === undefined && this._currentText.length + insertLen <= FLATTEN_FLUSH_THRESHOLD) {
+      this._currentText = text + this._currentText;
+    } else {
+      this._flushCurrentText();
+      const texts = this._texts!;
+      let index = -1;
+      let localIndex = 0;
+
+      if (pos < textLength / 2) {
+        // start searching from the front
+        let endPos = 0;
+        for (let i = 0; i < texts.length; i++) {
+          const textItem = texts[i];
+          const startPos = endPos;
+          endPos += textItem.length;
+          if (endPos >= pos) {
+            index = i;
+            localIndex = pos - startPos;
+            break;
+          }
+        }
+      } else {
+        // start searching from the back
+        let startPos = textLength;
+        for (let i = texts.length - 1; i >= 0; i--) {
+          const textItem = texts[i];
+          startPos -= textItem.length;
+          if (startPos <= pos) {
+            index = i;
+            localIndex = pos - startPos;
+            break;
+          }
+        }
+      }
+
+      if (index === -1) {
+        throw new Error("Unhandled situation inserting. This should never happen.");
+      }
 
       if (localIndex === 0) {
-        texts.splice(index, 0, text);
+        if (index === 0) {
+          texts.unshift(text);
+        } else {
+          texts.splice(index, 0, text);
+        }
       } else if (localIndex === texts[index].length) {
         texts.splice(index + 1, 0, text);
       } else {
@@ -751,32 +979,20 @@ export default class CodeBlockWriter {
       }
     }
 
-    function getArrayIndexAndLocalIndex() {
-      if (pos < textLength / 2) {
-        // start searching from the front
-        let endPos = 0;
-        for (let i = 0; i < texts.length; i++) {
-          const textItem = texts[i];
-          const startPos = endPos;
-          endPos += textItem.length;
-          if (endPos >= pos) {
-            return { index: i, localIndex: pos - startPos };
-          }
-        }
-      } else {
-        // start searching from the back
-        let startPos = textLength;
-        for (let i = texts.length - 1; i >= 0; i--) {
-          const textItem = texts[i];
-          startPos -= textItem.length;
-          if (startPos <= pos) {
-            return { index: i, localIndex: pos - startPos };
-          }
-        }
-      }
-
-      throw new Error("Unhandled situation inserting. This should never happen.");
+    this._length += insertLen;
+    if (pos < this._blockCommentEndPos) {
+      this._blockCommentEndPos += insertLen;
+    } else if (pos === this._blockCommentEndPos) {
+      this._blockCommentEndPos = -1;
     }
+    if (pos <= this._lineCommentEndPos) {
+      this._lineCommentEndPos += insertLen;
+    }
+    if (this._lastCharCode === CHARS.NEW_LINE || this._lastCharCode === CHARS.CARRIAGE_RETURN) {
+      this._recomputeTrailingNewLines();
+    }
+
+    return this;
   }
 
   /**
@@ -790,14 +1006,14 @@ export default class CodeBlockWriter {
    * Gets if the writer is currently in a comment.
    */
   isInComment(): boolean {
-    return this._currentCommentChar !== undefined;
+    return this._state >= STATE_LINE_COMMENT && this._state <= STATE_BLOCK_COMMENT_JUST_OPENED;
   }
 
   /**
    * Gets if the writer is currently at the start of the first line of the text, block, or indentation block.
    */
   isAtStartOfFirstLineOfBlock(): boolean {
-    return this._isOnFirstLineOfBlock && (this._lastCharCode === undefined || this._lastCharCode === CHARS.NEW_LINE);
+    return this._isOnFirstLineOfBlock && (this._lastCharCode === -1 || this._lastCharCode === CHARS.NEW_LINE);
   }
 
   /**
@@ -811,8 +1027,7 @@ export default class CodeBlockWriter {
    * Gets if the writer is currently in a string.
    */
   isInString(): boolean {
-    const stack = this._stringCharStack;
-    return stack !== undefined && stack.length > 0 && stack[stack.length - 1] !== CHARS.OPEN_BRACE;
+    return this._state >= STATE_DOUBLE_QUOTE && this._state <= STATE_TEMPLATE_STRING;
   }
 
   /**
@@ -847,7 +1062,7 @@ export default class CodeBlockWriter {
    * Gets the last char written.
    */
   getLastChar(): string | undefined {
-    return this._lastCharCode === undefined ? undefined : String.fromCharCode(this._lastCharCode);
+    return this._lastCharCode === -1 ? undefined : String.fromCharCode(this._lastCharCode);
   }
 
   /**
@@ -866,23 +1081,40 @@ export default class CodeBlockWriter {
       return true;
     }
 
-    // flush larger buffers into _texts so interleaving writes with endsWith doesn't flatten the same ConsString repeatedly
-    if (this._texts === undefined && this._currentText.length <= 256) {
-      return this._currentText.endsWith(text);
-    }
-
-    if (this._currentText.length > 0) {
+    // flush larger buffers into _texts so interleaving writes with endsWith doesn't flatten the same ConsString repeatedly,
+    // while keeping small _currentText buffers un-flushed to avoid fragmenting _texts
+    if (this._currentText.length > FLATTEN_FLUSH_THRESHOLD) {
       this._flushCurrentText();
     }
 
-    const texts = this._texts!;
-    const lastChunk = texts[texts.length - 1];
-    if (lastChunk.length >= textLength) {
-      return lastChunk.endsWith(text);
+    const currentText = this._currentText;
+    const currentLen = currentText.length;
+    if (currentLen >= textLength) {
+      return currentText.endsWith(text);
     }
 
     let textIndex = textLength - 1;
-    for (let i = texts.length - 1; i >= 0; i--) {
+    if (currentLen > 0) {
+      // last char was already verified against _lastCharCode above
+      textIndex--;
+      for (let j = currentLen - 2; j >= 0; j--) {
+        if (text.charCodeAt(textIndex) !== currentText.charCodeAt(j)) {
+          return false;
+        }
+        textIndex--;
+      }
+    }
+
+    const texts = this._texts!;
+    const lastChunkIndex = texts.length - 1;
+    if (currentLen === 0) {
+      const lastChunk = texts[lastChunkIndex];
+      if (lastChunk.length >= textLength) {
+        return lastChunk.endsWith(text);
+      }
+    }
+
+    for (let i = lastChunkIndex; i >= 0; i--) {
       const chunk = texts[i];
       for (let j = chunk.length - 1; j >= 0; j--) {
         if (text.charCodeAt(textIndex) !== chunk.charCodeAt(j)) {
@@ -905,7 +1137,32 @@ export default class CodeBlockWriter {
    * will combine the internal array into a string.
    */
   iterateLastChars<T>(action: (char: string, index: number) => T | undefined): T | undefined {
-    return this.iterateLastCharCodes((charCode, index) => action(String.fromCharCode(charCode), index));
+    if (this._currentText.length > FLATTEN_FLUSH_THRESHOLD) {
+      this._flushCurrentText();
+    }
+    let index = this._length;
+    const currentText = this._currentText;
+    for (let j = currentText.length - 1; j >= 0; j--) {
+      index--;
+      const result = action(currentText[j], index);
+      if (result != null) {
+        return result;
+      }
+    }
+    const texts = this._texts;
+    if (texts !== undefined) {
+      for (let i = texts.length - 1; i >= 0; i--) {
+        const chunk = texts[i];
+        for (let j = chunk.length - 1; j >= 0; j--) {
+          index--;
+          const result = action(chunk[j], index);
+          if (result != null) {
+            return result;
+          }
+        }
+      }
+    }
+    return undefined;
   }
 
   /**
@@ -917,6 +1174,9 @@ export default class CodeBlockWriter {
    * `iterateLastChars` as this won't allocate a string per character.
    */
   iterateLastCharCodes<T>(action: (charCode: number, index: number) => T | undefined): T | undefined {
+    if (this._currentText.length > FLATTEN_FLUSH_THRESHOLD) {
+      this._flushCurrentText();
+    }
     let index = this._length;
     const currentText = this._currentText;
     for (let j = currentText.length - 1; j >= 0; j--) {
@@ -955,29 +1215,128 @@ export default class CodeBlockWriter {
       this._currentText = "";
     }
     if (texts.length > 1) {
-      const text = texts.join("");
-      texts.length = 0;
-      texts.push(text);
+      texts[0] = texts.join("");
+      texts.length = 1;
     }
 
     return texts[0] || "";
   }
 
   /** @internal */
-  private _writeSpacesOrTabs(text: string): this {
+  private _runIndentedBlockBody(block?: () => void) {
+    this._currentIndentation++;
+    this._isOnFirstLineOfBlock = true;
+    try {
+      if (block != null) {
+        block();
+      }
+    } finally {
+      this._isOnFirstLineOfBlock = false;
+      this._currentIndentation = Math.max(0, this._currentIndentation - 1);
+    }
+  }
+
+  /** @internal */
+  private _writeOpenBlock(addLeadingSpace: boolean) {
+    let prefix: string;
+    if (this._lastCharCode === -1 || this._lastCharCode === CHARS.NEW_LINE) {
+      const indent = this._getCurrentIndentText();
+      prefix = indent.length === 0 ? this._openBlockNewLine : indent + this._openBlockNewLine;
+    } else if (addLeadingSpace && this._lastCharCode !== CHARS.SPACE) {
+      prefix = this._spaceOpenBlockNewLine;
+    } else {
+      prefix = this._openBlockNewLine;
+    }
+    this._currentText += prefix;
+    this._length += prefix.length;
+    this._lastCharCode = CHARS.NEW_LINE;
+    this._trailingNewLines = 1;
+    if (this._currentText.length >= MAX_CHUNK_LENGTH) {
+      this._flushCurrentText();
+    }
+    if (this._queuedIndentation !== -1 || (this._savedIndentationStates !== undefined && this._savedIndentationStates.length > 0)) {
+      this._dequeueQueuedIndentation(false, CHARS.OPEN_BRACE);
+    }
+  }
+
+  /** @internal */
+  private _writeCloseBlock() {
+    if (this._newLineOnNextWrite) {
+      this._newLineOnNextWrite = false;
+      this._baseWriteNewline(/* isDeferredNewLine */ true);
+    } else if (this._lastCharCode !== CHARS.NEW_LINE) {
+      this._baseWriteNewline();
+    }
+    const indent = this._getCurrentIndentText();
+    const text = indent.length === 0 ? "}" : indent + "}";
+    this._currentText += text;
+    this._length += text.length;
+    this._lastCharCode = CHARS.CLOSE_BRACE;
+    this._trailingNewLines = 0;
+    if (this._currentText.length >= MAX_CHUNK_LENGTH) {
+      this._flushCurrentText();
+    }
+  }
+
+  /** @internal */
+  private _appendQuotedInline(indent: string, quoteChar: string, escaped: string) {
+    // append directly so V8 does not flatten quoteChar + escaped + quoteChar just to read its last charCode
+    this._currentText += indent.length === 0
+      ? quoteChar + escaped + quoteChar
+      : indent + quoteChar + escaped + quoteChar;
+    this._length += indent.length + escaped.length + 2;
+    this._lastCharCode = this._quoteCharCode;
+    this._trailingNewLines = 0;
+    if (this._currentText.length >= MAX_CHUNK_LENGTH) {
+      this._flushCurrentText();
+    }
+  }
+
+  /** @internal */
+  private _writeSpacesOrTabs(text: string, charCode: number): this {
     this._newLineIfNewLineOnNextWrite();
+    return this._writeSpacesOrTabsNoDeferredNewLine(text, charCode);
+  }
+
+  /** @internal */
+  private _writeSpacesOrTabsNoDeferredNewLine(text: string, charCode: number): this {
+    if (this._state === STATE_TOP_LEVEL) {
+      const indent = (this._lastCharCode === -1 || this._lastCharCode === CHARS.NEW_LINE)
+        ? this._getCurrentIndentText()
+        : "";
+      this._currentText += indent.length === 0 ? text : indent + text;
+      this._length += indent.length + text.length;
+      this._lastCharCode = charCode;
+      this._trailingNewLines = 0;
+      if (this._currentText.length >= MAX_CHUNK_LENGTH) {
+        this._flushCurrentText();
+      }
+      return this;
+    }
     if (!this.isInString()) {
-      if (this._lastCharCode === undefined || this._lastCharCode === CHARS.NEW_LINE) {
+      if (this._lastCharCode === -1 || this._lastCharCode === CHARS.NEW_LINE) {
         this._writeIndentation();
+        this._lineStartIndentLength = 0;
       }
     }
-    if (this._pendingSlash !== PendingSlash.None) {
+    if (this._state >= STATE_PENDING_SLASH_NON_REGEX) {
       this._updateInternalState(text);
-    } else if (this._currentCommentChar === CommentChar.StarJustOpened) {
-      this._currentCommentChar = CommentChar.Star;
+    } else if (this._state === STATE_BLOCK_COMMENT_JUST_OPENED) {
+      this._state = STATE_BLOCK_COMMENT;
     }
-    this._internalWrite(text);
+    this._appendSpacesOrTabsRaw(text, charCode);
     return this;
+  }
+
+  /** @internal */
+  private _appendSpacesOrTabsRaw(text: string, charCode: number) {
+    this._currentText += text;
+    this._length += text.length;
+    this._lastCharCode = charCode;
+    this._trailingNewLines = 0;
+    if (this._currentText.length >= MAX_CHUNK_LENGTH) {
+      this._flushCurrentText();
+    }
   }
 
   /** @internal */
@@ -987,258 +1346,318 @@ export default class CodeBlockWriter {
       return;
     }
 
-    let newlineIndex = text.indexOf("\n");
+    const newlineIndex = text.indexOf("\n");
     if (newlineIndex === -1) {
       this._writeIndividual(text);
       return;
     }
 
+    this._writeIndentingNewLinesFrom(text, newlineIndex);
+  }
+
+  /** @internal */
+  private _writeIndentingNewLinesFrom(text: string, newlineIndex: number, knownHasSpecialChar = false) {
+    const len = text.length;
+    if (
+      !knownHasSpecialChar
+      && this._state === STATE_TOP_LEVEL
+      && this._queuedIndentation === -1
+      && (this._savedIndentationStates === undefined || this._savedIndentationStates.length === 0)
+      && !PLAIN_MULTILINE_RE.test(text)
+    ) {
+      if (this._currentIndentation === 0 && this._newLine === "\n" && text.indexOf("\r") === -1) {
+        this._currentText += text;
+        this._length += len;
+        const lastChar = text.charCodeAt(len - 1);
+        this._lastCharCode = lastChar;
+        if (lastChar !== CHARS.NEW_LINE) {
+          this._trailingNewLines = 0;
+        } else if (len >= 2 && text.charCodeAt(len - 2) === CHARS.NEW_LINE) {
+          this._trailingNewLines = 2;
+        } else if (len === 1) {
+          if (this._trailingNewLines < 2) {
+            this._trailingNewLines++;
+          }
+        } else {
+          this._trailingNewLines = 1;
+        }
+        this._isOnFirstLineOfBlock = false;
+        if (this._currentText.length >= MAX_CHUNK_LENGTH) {
+          this._flushCurrentText();
+        }
+        return;
+      }
+
+      this._writePlainMultiline(text, newlineIndex);
+      return;
+    }
+
     let start = 0;
-    while (newlineIndex !== -1) {
-      const end = newlineIndex > start && text.charCodeAt(newlineIndex - 1) === CHARS.CARRIAGE_RETURN
-        ? newlineIndex - 1
-        : newlineIndex;
+    let nl = newlineIndex;
+    while (nl !== -1) {
+      const end = nl > start && text.charCodeAt(nl - 1) === CHARS.CARRIAGE_RETURN
+        ? nl - 1
+        : nl;
       if (end > start) {
         this._writeIndividual(text.slice(start, end));
       }
       this._baseWriteNewline();
-      start = newlineIndex + 1;
-      newlineIndex = text.indexOf("\n", start);
+      start = nl + 1;
+      nl = text.indexOf("\n", start);
     }
 
-    if (start < text.length) {
+    if (start < len) {
       this._writeIndividual(text.slice(start));
     }
   }
 
   /** @internal */
+  private _writePlainMultiline(text: string, firstNewLineIndex: number) {
+    const len = text.length;
+    const indent = this._getCurrentIndentText();
+    const indentLen = indent.length;
+    const newLine = this._newLine;
+    let atLineStart = this._lastCharCode === -1 || this._lastCharCode === CHARS.NEW_LINE;
+    let trailingNewLines = this._trailingNewLines;
+    let start = 0;
+    let nl = firstNewLineIndex;
+    let out = "";
+
+    while (nl !== -1) {
+      const end = nl > start && text.charCodeAt(nl - 1) === CHARS.CARRIAGE_RETURN
+        ? nl - 1
+        : nl;
+      if (end > start) {
+        if (atLineStart && indentLen > 0) {
+          out += indent;
+          trailingNewLines = 1;
+        } else if (text.charCodeAt(end - 1) !== CHARS.CARRIAGE_RETURN) {
+          trailingNewLines = 1;
+        } else {
+          let allCr = true;
+          for (let k = end - 2; k >= start; k--) {
+            if (text.charCodeAt(k) !== CHARS.CARRIAGE_RETURN) {
+              allCr = false;
+              break;
+            }
+          }
+          if (!allCr) {
+            trailingNewLines = 1;
+          } else if (trailingNewLines < 2) {
+            trailingNewLines++;
+          }
+        }
+        out += text.slice(start, end) + newLine;
+      } else {
+        out += newLine;
+        if (trailingNewLines < 2) {
+          trailingNewLines++;
+        }
+      }
+      atLineStart = true;
+      start = nl + 1;
+      nl = text.indexOf("\n", start);
+    }
+
+    let lastChar = CHARS.NEW_LINE;
+    if (start < len) {
+      const tail = text.slice(start);
+      if (indentLen > 0) {
+        out += indent + tail;
+        trailingNewLines = 0;
+      } else {
+        out += tail;
+        if (text.charCodeAt(len - 1) !== CHARS.CARRIAGE_RETURN) {
+          trailingNewLines = 0;
+        } else {
+          for (let k = len - 2; k >= start; k--) {
+            if (text.charCodeAt(k) !== CHARS.CARRIAGE_RETURN) {
+              trailingNewLines = 0;
+              break;
+            }
+          }
+        }
+      }
+      lastChar = text.charCodeAt(len - 1);
+    }
+
+    this._currentText += out;
+    this._length += out.length;
+    this._lastCharCode = lastChar;
+    this._trailingNewLines = trailingNewLines;
+    this._isOnFirstLineOfBlock = false;
+    if (this._currentText.length >= MAX_CHUNK_LENGTH) {
+      this._flushCurrentText();
+    }
+  }
+
+  /** @internal */
   private _writeIndividual(s: string) {
+    let wroteIndent = false;
     if (!this.isInString()) {
-      if (this._lastCharCode === undefined || this._lastCharCode === CHARS.NEW_LINE) {
-        this._writeIndentation();
+      if (this._lastCharCode === -1 || this._lastCharCode === CHARS.NEW_LINE) {
+        wroteIndent = this._writeIndentation();
       }
     }
 
     this._updateInternalState(s);
+    if (wroteIndent) {
+      this._lineStartIndentLength = 0;
+    }
+    this._internalWrite(s);
+  }
+
+  /** @internal */
+  private _writeIndividualFrom(s: string, startIndex: number) {
+    let wroteIndent = false;
+    if (this._lastCharCode === -1 || this._lastCharCode === CHARS.NEW_LINE) {
+      wroteIndent = this._writeIndentation();
+    }
+
+    this._updateInternalStateFrom(s, startIndex, /* startAtSpecial */ true);
+    if (wroteIndent) {
+      this._lineStartIndentLength = 0;
+    }
     this._internalWrite(s);
   }
 
   /** @internal */
   private _baseWriteNewline(isDeferredNewLine = false) {
-    if (this._currentCommentChar === CommentChar.Line) {
-      this._currentCommentChar = undefined;
-      this._lineCommentEndPos = this._length - 1;
-    } else if (this._currentCommentChar === CommentChar.StarJustOpened) {
-      this._currentCommentChar = CommentChar.Star;
-    }
-    this._isInRegEx = false;
-    this._isInRegExCharClass = false;
-    this._pendingSlash = PendingSlash.None;
-
-    const stack = this._stringCharStack;
-    if (stack !== undefined && stack.length > 0) {
-      const lastStringCharOnStack = stack[stack.length - 1];
-      if (
-        (lastStringCharOnStack === CHARS.DOUBLE_QUOTE || lastStringCharOnStack === CHARS.SINGLE_QUOTE)
-        && !this._isNewLineEscaped()
-      ) {
-        stack.pop();
+    const state = this._state;
+    if (state !== STATE_TOP_LEVEL) {
+      if (state === STATE_LINE_COMMENT) {
+        this._lineCommentEndPos = this._length - 1;
+        this._state = this._getCodeState();
+      } else if (state === STATE_BLOCK_COMMENT_JUST_OPENED) {
+        this._state = STATE_BLOCK_COMMENT;
+      } else if (state >= STATE_REGEX) {
+        this._state = this._getCodeState();
+      } else if ((state === STATE_DOUBLE_QUOTE || state === STATE_SINGLE_QUOTE) && !this._isNewLineEscaped()) {
+        this._state = this._getCodeState();
       }
     }
 
     const prevCharCode = this._lastCharCode;
     this._internalWriteNewLine();
     this._isOnFirstLineOfBlock = false;
-    this._dequeueQueuedIndentation(isDeferredNewLine, prevCharCode);
+    if (this._queuedIndentation !== -1 || (this._savedIndentationStates !== undefined && this._savedIndentationStates.length > 0)) {
+      this._dequeueQueuedIndentation(isDeferredNewLine, prevCharCode);
+    }
   }
 
   /** @internal */
-  private _dequeueQueuedIndentation(isDeferredNewLine: boolean, prevCharCode: number | undefined) {
+  private _dequeueQueuedIndentation(isDeferredNewLine: boolean, prevCharCode: number) {
     const savedStates = this._savedIndentationStates;
-    if (this._queuedIndentation == null && (savedStates == null || savedStates.length === 0)) {
-      return;
-    }
-
     let cachedWasLastBlock: boolean | undefined;
 
-    if (this._queuedIndentation != null) {
+    if (this._queuedIndentation !== -1) {
       if (isDeferredNewLine && this._skipDequeueOnDeferredNewLine) {
         this._skipDequeueOnDeferredNewLine = false;
       } else {
         if (this._queuedOnlyIfNotBlock && (cachedWasLastBlock ??= wasLastBlock(this, prevCharCode))) {
-          this._queuedIndentation = undefined;
-          this._queuedOnlyIfNotBlock = undefined;
+          this._queuedIndentation = -1;
+          this._queuedOnlyIfNotBlock = false;
         } else {
           this._currentIndentation = this._queuedIndentation;
-          this._queuedIndentation = undefined;
-          this._queuedOnlyIfNotBlock = undefined;
+          this._queuedIndentation = -1;
+          this._queuedOnlyIfNotBlock = false;
         }
         this._skipDequeueOnDeferredNewLine = false;
       }
     }
 
-    if (savedStates != null) {
+    if (savedStates !== undefined) {
       for (let i = 0; i < savedStates.length; i++) {
         const state = savedStates[i];
-        if (state.queued == null) {
+        if (state.queued === -1) {
           continue;
         }
         if (isDeferredNewLine && state.skipDequeueOnDeferredNewLine) {
           state.skipDequeueOnDeferredNewLine = false;
         } else {
           if (state.queuedOnlyIfNotBlock && (cachedWasLastBlock ??= wasLastBlock(this, prevCharCode))) {
-            state.queued = undefined;
-            state.queuedOnlyIfNotBlock = undefined;
+            state.queued = -1;
+            state.queuedOnlyIfNotBlock = false;
           } else {
             state.current = state.queued;
-            state.queued = undefined;
-            state.queuedOnlyIfNotBlock = undefined;
+            state.queued = -1;
+            state.queuedOnlyIfNotBlock = false;
           }
           state.skipDequeueOnDeferredNewLine = false;
         }
       }
     }
+  }
 
-    function wasLastBlock(writer: CodeBlockWriter, charCodeBeforeNewLine: number | undefined): boolean {
-      if (charCodeBeforeNewLine === CHARS.OPEN_BRACE) {
-        return true;
-      }
-      if (charCodeBeforeNewLine !== CHARS.CARRIAGE_RETURN) {
-        return false;
-      }
-      let foundNewLine = false;
-      return writer.iterateLastCharCodes(charCode => {
-        switch (charCode) {
-          case CHARS.NEW_LINE:
-            if (foundNewLine) {
-              return false;
-            } else {
-              foundNewLine = true;
-            }
-            break;
-          case CHARS.CARRIAGE_RETURN:
-            return undefined;
-          case CHARS.OPEN_BRACE:
-            return true;
-          default:
-            return false;
-        }
-      }) === true;
-    }
+  /** @internal */
+  private _getCodeState() {
+    const stack = this._templateBraceDepthStack;
+    return stack !== undefined && stack.length > 0 ? STATE_TEMPLATE_EXPR : STATE_TOP_LEVEL;
   }
 
   /** @internal */
   private _updateInternalState(str: string) {
     const len = str.length;
-    if (len === 0 || this._currentCommentChar === CommentChar.Line) {
+    if (len === 0 || this._state === STATE_LINE_COMMENT) {
       return;
     }
+    this._updateInternalStateFrom(str, 0, false);
+  }
 
-    let stringCharStack = this._stringCharStack;
-    let i = 0;
-
-    // regex search beats char-by-char scanning on longer top-level lines
-    if (
-      len >= TOP_LEVEL_RE_MIN_LENGTH
-      && this._pendingSlash === PendingSlash.None
-      && !this._isInRegEx
-      && this._currentCommentChar === undefined
-      && (stringCharStack === undefined || stringCharStack.length === 0)
-    ) {
-      const matchIndex = str.search(TOP_LEVEL_CHAR_RE);
-      if (matchIndex === -1) {
-        return;
-      }
-      i = matchIndex;
-    }
+  /** @internal */
+  private _updateInternalStateFrom(str: string, startIndex: number, startAtSpecial: boolean) {
+    const len = str.length;
+    let i = startIndex;
 
     while (i < len) {
-      if (this._pendingSlash !== PendingSlash.None) {
-        const pendingSlash = this._pendingSlash;
-        this._pendingSlash = PendingSlash.None;
-        const currentChar = str.charCodeAt(i);
-        if (currentChar === CHARS.FORWARD_SLASH) {
-          this._currentCommentChar = CommentChar.Line;
-          return;
-        } else if (currentChar === CHARS.ASTERISK) {
-          this._blockCommentSlashKind = pendingSlash;
-          this._currentCommentChar = CommentChar.StarJustOpened;
-          i++;
-          continue;
-        } else if (
-          (pendingSlash === PendingSlash.Regex
-            || (pendingSlash === PendingSlash.RegexExceptGreaterThan && currentChar !== GREATER_THAN_CHAR_CODE))
-          && currentChar !== CHARS.NEW_LINE && currentChar !== CHARS.CARRIAGE_RETURN
-        ) {
-          this._isInRegEx = true;
-          this._isInRegExCharClass = currentChar === CHARS.OPEN_BRACKET;
-          i++;
-          continue;
-        }
-      }
+      const state = this._state;
 
-      if (this._isInRegEx) {
-        while (i < len) {
-          const currentChar = str.charCodeAt(i);
-          if (currentChar === CHARS.CARRIAGE_RETURN || currentChar === CHARS.NEW_LINE) {
-            this._isInRegEx = false;
-            this._isInRegExCharClass = false;
-            i++;
-            break;
-          } else if (currentChar === CHARS.OPEN_BRACKET && !this._isInRegExCharClass) {
-            if ((i === 0 ? this._lastCharCode : str.charCodeAt(i - 1)) !== CHARS.BACK_SLASH || !this._isCharEscaped(str, i)) {
-              this._isInRegExCharClass = true;
-            }
-          } else if (currentChar === CHARS.CLOSE_BRACKET && this._isInRegExCharClass) {
-            if ((i === 0 ? this._lastCharCode : str.charCodeAt(i - 1)) !== CHARS.BACK_SLASH || !this._isCharEscaped(str, i)) {
-              this._isInRegExCharClass = false;
-            }
-          } else if (currentChar === CHARS.FORWARD_SLASH && !this._isInRegExCharClass) {
-            if ((i === 0 ? this._lastCharCode : str.charCodeAt(i - 1)) !== CHARS.BACK_SLASH || !this._isCharEscaped(str, i)) {
-              this._isInRegEx = false;
-              i++;
-              break;
-            }
-          }
-          i++;
-        }
-        continue;
-      }
-
-      if (this._currentCommentChar !== undefined) {
-        if (this._currentCommentChar === CommentChar.StarJustOpened) {
-          const closeIndex = str.indexOf("*/", i);
-          if (closeIndex === -1) {
-            this._currentCommentChar = CommentChar.Star;
+      if (state === STATE_TOP_LEVEL) {
+        if (startAtSpecial) {
+          startAtSpecial = false;
+        } else if (len - i >= RE_SCAN_MIN_LENGTH) {
+          TOP_LEVEL_CHAR_RE_G.lastIndex = i;
+          if (!TOP_LEVEL_CHAR_RE_G.test(str)) {
             return;
           }
-          this._currentCommentChar = undefined;
-          this._blockCommentEndPos = this._length + closeIndex + 1;
-          i = closeIndex + 2;
+          i = TOP_LEVEL_CHAR_RE_G.lastIndex - 1;
+        } else {
+          while (i < len) {
+            const c = str.charCodeAt(i);
+            if (c <= CHARS.BACK_TICK && IS_TOP_LEVEL_CHAR[c] !== 0) {
+              break;
+            }
+            i++;
+          }
+          if (i >= len) {
+            return;
+          }
+        }
+
+        const currentChar = str.charCodeAt(i);
+        if (currentChar === CHARS.FORWARD_SLASH) {
+          const nextIndex = this._handleSlashInCode(str, i);
+          if (nextIndex === -1) {
+            return;
+          }
+          i = nextIndex;
           continue;
         }
-        // CommentChar.Star
-        if (i === 0 && str.charCodeAt(0) === CHARS.FORWARD_SLASH && this._lastCharCode === CHARS.ASTERISK) {
-          this._currentCommentChar = undefined;
-          this._blockCommentEndPos = this._length;
-          i = 1;
-          continue;
+        // DOUBLE_QUOTE, SINGLE_QUOTE, or BACK_TICK
+        const pastChar = i === 0 ? this._lastCharCode : str.charCodeAt(i - 1);
+        if (pastChar !== CHARS.BACK_SLASH || !this._isCharEscaped(str, i)) {
+          this._state = currentChar === CHARS.DOUBLE_QUOTE
+            ? STATE_DOUBLE_QUOTE
+            : currentChar === CHARS.SINGLE_QUOTE
+            ? STATE_SINGLE_QUOTE
+            : STATE_TEMPLATE_STRING;
         }
-        const closeIndex = str.indexOf("*/", i);
-        if (closeIndex === -1) {
-          return;
-        }
-        this._currentCommentChar = undefined;
-        this._blockCommentEndPos = this._length + closeIndex + 1;
-        i = closeIndex + 2;
+        i++;
         continue;
       }
 
-      const stackLength = stringCharStack === undefined ? 0 : stringCharStack.length;
-      const topStringChar = stackLength === 0 ? undefined : stringCharStack![stackLength - 1];
-
-      if (topStringChar === CHARS.DOUBLE_QUOTE || topStringChar === CHARS.SINGLE_QUOTE) {
-        const quoteStr = topStringChar === CHARS.DOUBLE_QUOTE ? `"` : "'";
+      if (state === STATE_DOUBLE_QUOTE || state === STATE_SINGLE_QUOTE) {
+        const quoteStr = state === STATE_DOUBLE_QUOTE ? `"` : "'";
         while (i < len) {
           const quoteIndex = str.indexOf(quoteStr, i);
           if (quoteIndex === -1) {
@@ -1247,107 +1666,239 @@ export default class CodeBlockWriter {
           const pastChar = quoteIndex === 0 ? this._lastCharCode : str.charCodeAt(quoteIndex - 1);
           i = quoteIndex + 1;
           if (pastChar !== CHARS.BACK_SLASH || !this._isCharEscaped(str, quoteIndex)) {
-            stringCharStack!.pop();
+            this._state = this._getCodeState();
             break;
           }
         }
         continue;
       }
 
-      if (topStringChar === CHARS.BACK_TICK) {
+      if (state === STATE_LINE_COMMENT) {
+        return;
+      }
+
+      if (state === STATE_BLOCK_COMMENT) {
+        if (i === 0 && str.charCodeAt(0) === CHARS.FORWARD_SLASH && this._lastCharCode === CHARS.ASTERISK) {
+          this._state = this._getCodeState();
+          this._blockCommentEndPos = this._length;
+          i = 1;
+          continue;
+        }
+        const closeIndex = str.indexOf("*/", i);
+        if (closeIndex === -1) {
+          return;
+        }
+        this._state = this._getCodeState();
+        this._blockCommentEndPos = this._length + closeIndex + 1;
+        i = closeIndex + 2;
+        continue;
+      }
+
+      if (state === STATE_BLOCK_COMMENT_JUST_OPENED) {
+        const closeIndex = str.indexOf("*/", i);
+        if (closeIndex === -1) {
+          this._state = STATE_BLOCK_COMMENT;
+          return;
+        }
+        this._state = this._getCodeState();
+        this._blockCommentEndPos = this._length + closeIndex + 1;
+        i = closeIndex + 2;
+        continue;
+      }
+
+      if (state === STATE_TEMPLATE_STRING) {
+        if (i === 0 && str.charCodeAt(0) === CHARS.OPEN_BRACE && this._lastCharCode === CHARS.DOLLAR_SIGN) {
+          i = 1;
+          if (!this._isCharEscaped(str, -1)) {
+            (this._templateBraceDepthStack ??= []).push(1);
+            this._state = STATE_TEMPLATE_EXPR;
+            continue;
+          }
+          if (i >= len) {
+            return;
+          }
+        }
+
+        if (len - i >= RE_SCAN_MIN_LENGTH) {
+          while (i < len) {
+            TEMPLATE_STRING_RE_G.lastIndex = i;
+            if (!TEMPLATE_STRING_RE_G.test(str)) {
+              return;
+            }
+            const hitIndex = TEMPLATE_STRING_RE_G.lastIndex - 1;
+            const currentChar = str.charCodeAt(hitIndex);
+            i = hitIndex + 1;
+            if (currentChar === CHARS.BACK_TICK) {
+              const pastChar = hitIndex === 0 ? this._lastCharCode : str.charCodeAt(hitIndex - 1);
+              if (pastChar !== CHARS.BACK_SLASH || !this._isCharEscaped(str, hitIndex)) {
+                this._state = this._getCodeState();
+                break;
+              }
+            } else {
+              // matched "${" so hitIndex >= 1 and str[hitIndex - 1] === '$'
+              const beforeDollar = hitIndex === 1 ? this._lastCharCode : str.charCodeAt(hitIndex - 2);
+              if (beforeDollar !== CHARS.BACK_SLASH || !this._isCharEscaped(str, hitIndex - 1)) {
+                (this._templateBraceDepthStack ??= []).push(1);
+                this._state = STATE_TEMPLATE_EXPR;
+                break;
+              }
+            }
+          }
+        } else {
+          while (i < len) {
+            const currentChar = str.charCodeAt(i);
+            if (currentChar === CHARS.BACK_TICK) {
+              const pastChar = i === 0 ? this._lastCharCode : str.charCodeAt(i - 1);
+              i++;
+              if (pastChar !== CHARS.BACK_SLASH || !this._isCharEscaped(str, i - 1)) {
+                this._state = this._getCodeState();
+                break;
+              }
+            } else if (currentChar === CHARS.OPEN_BRACE) {
+              const pastChar = i === 0 ? this._lastCharCode : str.charCodeAt(i - 1);
+              if (pastChar === CHARS.DOLLAR_SIGN) {
+                const beforeDollar = i === 1 ? this._lastCharCode : str.charCodeAt(i - 2);
+                if (beforeDollar !== CHARS.BACK_SLASH || !this._isCharEscaped(str, i - 1)) {
+                  (this._templateBraceDepthStack ??= []).push(1);
+                  this._state = STATE_TEMPLATE_EXPR;
+                  i++;
+                  break;
+                }
+              }
+              i++;
+            } else {
+              i++;
+            }
+          }
+        }
+        continue;
+      }
+
+      if (state === STATE_TEMPLATE_EXPR) {
+        if (len - i >= RE_SCAN_MIN_LENGTH) {
+          TEMPLATE_EXPR_RE_G.lastIndex = i;
+          if (!TEMPLATE_EXPR_RE_G.test(str)) {
+            return;
+          }
+          i = TEMPLATE_EXPR_RE_G.lastIndex - 1;
+        } else {
+          while (i < len) {
+            const c = str.charCodeAt(i);
+            if (c <= CHARS.CLOSE_BRACE && IS_TEMPLATE_EXPR_CHAR[c] !== 0) {
+              break;
+            }
+            i++;
+          }
+          if (i >= len) {
+            return;
+          }
+        }
+
+        const currentChar = str.charCodeAt(i);
+        if (currentChar === CHARS.OPEN_BRACE) {
+          const stack = this._templateBraceDepthStack!;
+          stack[stack.length - 1]++;
+          i++;
+          continue;
+        }
+        if (currentChar === CHARS.CLOSE_BRACE) {
+          const stack = this._templateBraceDepthStack!;
+          const topIdx = stack.length - 1;
+          const nextDepth = stack[topIdx] - 1;
+          if (nextDepth === 0) {
+            stack.pop();
+            this._state = STATE_TEMPLATE_STRING;
+          } else {
+            stack[topIdx] = nextDepth;
+          }
+          i++;
+          continue;
+        }
+        if (currentChar === CHARS.FORWARD_SLASH) {
+          const nextIndex = this._handleSlashInCode(str, i);
+          if (nextIndex === -1) {
+            return;
+          }
+          i = nextIndex;
+          continue;
+        }
+        // DOUBLE_QUOTE, SINGLE_QUOTE, or BACK_TICK
+        const pastChar = i === 0 ? this._lastCharCode : str.charCodeAt(i - 1);
+        if (pastChar !== CHARS.BACK_SLASH || !this._isCharEscaped(str, i)) {
+          this._state = currentChar === CHARS.DOUBLE_QUOTE
+            ? STATE_DOUBLE_QUOTE
+            : currentChar === CHARS.SINGLE_QUOTE
+            ? STATE_SINGLE_QUOTE
+            : STATE_TEMPLATE_STRING;
+        }
+        i++;
+        continue;
+      }
+
+      if (state === STATE_REGEX) {
         while (i < len) {
           const currentChar = str.charCodeAt(i);
-          if (currentChar === CHARS.BACK_TICK) {
-            const pastChar = i === 0 ? this._lastCharCode : str.charCodeAt(i - 1);
-            if (pastChar !== CHARS.BACK_SLASH || !this._isCharEscaped(str, i)) {
-              stringCharStack!.pop();
+          if (currentChar === CHARS.FORWARD_SLASH) {
+            if ((i === 0 ? this._lastCharCode : str.charCodeAt(i - 1)) !== CHARS.BACK_SLASH || !this._isCharEscaped(str, i)) {
+              this._state = this._getCodeState();
               i++;
               break;
             }
-          } else if (currentChar === CHARS.OPEN_BRACE) {
-            const pastChar = i === 0 ? this._lastCharCode : str.charCodeAt(i - 1);
-            if (pastChar === CHARS.DOLLAR_SIGN && !this._isCharEscaped(str, i - 1)) {
-              stringCharStack!.push(CHARS.OPEN_BRACE);
+          } else if (currentChar === CHARS.OPEN_BRACKET) {
+            if ((i === 0 ? this._lastCharCode : str.charCodeAt(i - 1)) !== CHARS.BACK_SLASH || !this._isCharEscaped(str, i)) {
+              this._state = STATE_REGEX_CHAR_CLASS;
               i++;
               break;
             }
+          } else if (currentChar === CHARS.CARRIAGE_RETURN || currentChar === CHARS.NEW_LINE) {
+            this._state = this._getCodeState();
+            i++;
+            break;
           }
           i++;
         }
         continue;
       }
 
-      // normal code (outside strings, comments, regex, and pending slash)
-      if (topStringChar === undefined) {
+      if (state === STATE_REGEX_CHAR_CLASS) {
         while (i < len) {
           const currentChar = str.charCodeAt(i);
-          if (currentChar > CHARS.BACK_TICK || IS_TOP_LEVEL_CHAR[currentChar] === 0) {
-            i++;
-            continue;
-          }
-          if (currentChar === CHARS.FORWARD_SLASH) {
-            const nextIndex = this._handleSlashInCode(str, i);
-            if (nextIndex === -1) {
-              return;
-            }
-            i = nextIndex;
-            if (this._currentCommentChar !== undefined || this._isInRegEx) {
+          if (currentChar === CHARS.CLOSE_BRACKET) {
+            if ((i === 0 ? this._lastCharCode : str.charCodeAt(i - 1)) !== CHARS.BACK_SLASH || !this._isCharEscaped(str, i)) {
+              this._state = STATE_REGEX;
+              i++;
               break;
             }
-            continue;
-          }
-          // DOUBLE_QUOTE, SINGLE_QUOTE, or BACK_TICK
-          const pastChar = i === 0 ? this._lastCharCode : str.charCodeAt(i - 1);
-          if (pastChar !== CHARS.BACK_SLASH || !this._isCharEscaped(str, i)) {
-            if (stringCharStack === undefined) {
-              stringCharStack = [];
-              this._stringCharStack = stringCharStack;
-            }
-            stringCharStack.push(currentChar);
+          } else if (currentChar === CHARS.CARRIAGE_RETURN || currentChar === CHARS.NEW_LINE) {
+            this._state = this._getCodeState();
             i++;
             break;
           }
           i++;
         }
-      } else {
-        // inside a template span `${ ... }` (topStringChar === CHARS.OPEN_BRACE)
-        while (i < len) {
-          const currentChar = str.charCodeAt(i);
-          if (currentChar > CHARS.CLOSE_BRACE || IS_TEMPLATE_EXPR_CHAR[currentChar] === 0) {
-            i++;
-            continue;
-          }
-          if (currentChar === CHARS.OPEN_BRACE) {
-            stringCharStack!.push(CHARS.OPEN_BRACE);
-            i++;
-            continue;
-          }
-          if (currentChar === CHARS.CLOSE_BRACE) {
-            stringCharStack!.pop();
-            i++;
-            break;
-          }
-          if (currentChar === CHARS.FORWARD_SLASH) {
-            const nextIndex = this._handleSlashInCode(str, i);
-            if (nextIndex === -1) {
-              return;
-            }
-            i = nextIndex;
-            if (this._currentCommentChar !== undefined || this._isInRegEx) {
-              break;
-            }
-            continue;
-          }
-          // DOUBLE_QUOTE, SINGLE_QUOTE, or BACK_TICK
-          const pastChar = i === 0 ? this._lastCharCode : str.charCodeAt(i - 1);
-          if (pastChar !== CHARS.BACK_SLASH || !this._isCharEscaped(str, i)) {
-            stringCharStack!.push(currentChar);
-            i++;
-            break;
-          }
-          i++;
-        }
+        continue;
       }
+
+      // STATE_PENDING_SLASH_NON_REGEX | STATE_PENDING_SLASH_REGEX | STATE_PENDING_SLASH_REGEX_EXCEPT_GT
+      const currentChar = str.charCodeAt(i);
+      if (currentChar === CHARS.FORWARD_SLASH) {
+        this._state = STATE_LINE_COMMENT;
+        return;
+      } else if (currentChar === CHARS.ASTERISK) {
+        this._blockCommentSlashKind = state;
+        this._state = STATE_BLOCK_COMMENT_JUST_OPENED;
+        i++;
+        continue;
+      } else if (
+        (state === STATE_PENDING_SLASH_REGEX
+          || (state === STATE_PENDING_SLASH_REGEX_EXCEPT_GT && currentChar !== GREATER_THAN_CHAR_CODE))
+        && currentChar !== CHARS.NEW_LINE && currentChar !== CHARS.CARRIAGE_RETURN
+      ) {
+        this._state = currentChar === CHARS.OPEN_BRACKET ? STATE_REGEX_CHAR_CLASS : STATE_REGEX;
+        i++;
+        continue;
+      }
+      this._state = this._getCodeState();
     }
   }
 
@@ -1356,99 +1907,204 @@ export default class CodeBlockWriter {
     if (slashIndex + 1 < str.length) {
       const nextChar = str.charCodeAt(slashIndex + 1);
       if (nextChar === CHARS.FORWARD_SLASH) {
-        this._currentCommentChar = CommentChar.Line;
+        this._state = STATE_LINE_COMMENT;
         return -1;
       } else if (nextChar === CHARS.ASTERISK) {
         this._blockCommentSlashKind = this._getPendingSlashKind(str, slashIndex);
-        this._currentCommentChar = CommentChar.StarJustOpened;
+        this._state = STATE_BLOCK_COMMENT_JUST_OPENED;
         return slashIndex + 2;
       }
       const pendingSlash = this._getPendingSlashKind(str, slashIndex);
       if (
-        (pendingSlash === PendingSlash.Regex
-          || (pendingSlash === PendingSlash.RegexExceptGreaterThan && nextChar !== GREATER_THAN_CHAR_CODE))
+        (pendingSlash === STATE_PENDING_SLASH_REGEX
+          || (pendingSlash === STATE_PENDING_SLASH_REGEX_EXCEPT_GT && nextChar !== GREATER_THAN_CHAR_CODE))
         && nextChar !== CHARS.NEW_LINE && nextChar !== CHARS.CARRIAGE_RETURN
       ) {
-        this._isInRegEx = true;
-        this._isInRegExCharClass = nextChar === CHARS.OPEN_BRACKET;
+        this._state = nextChar === CHARS.OPEN_BRACKET ? STATE_REGEX_CHAR_CLASS : STATE_REGEX;
         return slashIndex + 2;
       }
       return slashIndex + 1;
     }
-    this._pendingSlash = this._getPendingSlashKind(str, slashIndex);
+    this._state = this._getPendingSlashKind(str, slashIndex);
     return -1;
   }
 
   /** @internal */
   private _getPendingSlashKind(str: string, slashIndex: number) {
     let offset = 0;
-    let prevChar = this._getCharCodeBefore(str, slashIndex, offset);
-    // skip `!` as well so prefix `!` resolves to its preceding token while postfix non-null `a!` resolves to `a`
-    while (prevChar === CHARS.SPACE || prevChar === CHARS.TAB || prevChar === EXCLAMATION_CHAR_CODE) {
-      offset++;
-      prevChar = this._getCharCodeBefore(str, slashIndex, offset);
+    let prevChar: number | undefined;
+
+    // scan backwards inside str first to avoid helper calls on spaces/tabs/!
+    let idx = slashIndex - 1;
+    while (idx >= 0) {
+      const c = str.charCodeAt(idx);
+      if (c === CHARS.SPACE || c === CHARS.TAB || c === EXCLAMATION_CHAR_CODE) {
+        idx--;
+        offset++;
+      } else {
+        prevChar = c;
+        break;
+      }
     }
 
+    if (prevChar === undefined) {
+      if (this._lineStartIndentLength > 0) {
+        // preceding buffer chars are fresh line-start indentation; skip directly to the preceding newline or BOF
+        offset += this._lineStartIndentLength;
+        prevChar = this._length > this._lineStartIndentLength ? CHARS.NEW_LINE : undefined;
+      } else {
+        prevChar = this._getLastCharCodeWithOffset(offset - slashIndex);
+        while (prevChar === CHARS.SPACE || prevChar === CHARS.TAB || prevChar === EXCLAMATION_CHAR_CODE) {
+          offset++;
+          prevChar = this._getLastCharCodeWithOffset(offset - slashIndex);
+        }
+      }
+    }
+
+    if (prevChar === undefined) {
+      return STATE_PENDING_SLASH_REGEX;
+    }
     if (prevChar === CHARS.FORWARD_SLASH && this._length + slashIndex - 1 - offset === this._blockCommentEndPos) {
       return this._blockCommentSlashKind;
     }
     if (prevChar === CHARS.NEW_LINE || prevChar === CHARS.CARRIAGE_RETURN) {
-      return PendingSlash.RegexExceptGreaterThan;
+      return STATE_PENDING_SLASH_REGEX_EXCEPT_GT;
     }
-    if (prevChar === undefined || REGEX_PRECEDING_CHARS.has(prevChar)) {
-      return PendingSlash.Regex;
+    if (prevChar < 128 && IS_REGEX_PRECEDING_CHAR[prevChar] !== 0) {
+      return STATE_PENDING_SLASH_REGEX;
     }
     if (prevChar === PLUS_CHAR_CODE) {
-      return this._getCharCodeBefore(str, slashIndex, offset + 1) !== PLUS_CHAR_CODE ? PendingSlash.Regex : PendingSlash.NonRegex;
+      return this._getCharCodeBefore(str, slashIndex, offset + 1) !== PLUS_CHAR_CODE
+        ? STATE_PENDING_SLASH_REGEX
+        : STATE_PENDING_SLASH_NON_REGEX;
     }
     if (prevChar === MINUS_CHAR_CODE) {
-      return this._getCharCodeBefore(str, slashIndex, offset + 1) !== MINUS_CHAR_CODE ? PendingSlash.Regex : PendingSlash.NonRegex;
+      return this._getCharCodeBefore(str, slashIndex, offset + 1) !== MINUS_CHAR_CODE
+        ? STATE_PENDING_SLASH_REGEX
+        : STATE_PENDING_SLASH_NON_REGEX;
     }
     if (prevChar === GREATER_THAN_CHAR_CODE) {
-      return this._getCharCodeBefore(str, slashIndex, offset + 1) === EQUALS_CHAR_CODE ? PendingSlash.Regex : PendingSlash.NonRegex;
+      return this._getCharCodeBefore(str, slashIndex, offset + 1) === EQUALS_CHAR_CODE
+        ? STATE_PENDING_SLASH_REGEX
+        : STATE_PENDING_SLASH_NON_REGEX;
     }
-    if (isIdentifierChar(prevChar)) {
-      let word = "";
-      let charCode: number | undefined = prevChar;
-      while (charCode !== undefined && isIdentifierChar(charCode)) {
-        if (word.length >= MAX_REGEX_PRECEDING_KEYWORD_LENGTH) {
-          return PendingSlash.NonRegex;
+
+    // match the 15 regex-preceding keywords directly by their 7 possible ending letters with zero allocations
+    let kwOffset = -1;
+    let isReturn = false;
+    switch (prevChar) {
+      case 100: // 'd'
+        kwOffset = this._matchKeywordBefore(str, slashIndex, offset, "void");
+        if (kwOffset === -1) {
+          kwOffset = this._matchKeywordBefore(str, slashIndex, offset, "yield");
         }
-        word = String.fromCharCode(charCode) + word;
-        offset++;
-        charCode = this._getCharCodeBefore(str, slashIndex, offset);
-      }
-      if (!REGEX_PRECEDING_KEYWORDS.has(word)) {
-        return PendingSlash.NonRegex;
-      }
-      if (charCode === HASH_CHAR_CODE) {
-        return PendingSlash.NonRegex;
-      }
-      if (charCode === CHARS.CLOSE_BRACE && this._isUnicodeEscapeEnd(str, slashIndex, offset)) {
-        return PendingSlash.NonRegex;
-      }
-      let sawNewLine = false;
-      while (
-        charCode === CHARS.SPACE || charCode === CHARS.TAB
-        || charCode === CHARS.NEW_LINE || charCode === CHARS.CARRIAGE_RETURN
-      ) {
-        if (charCode === CHARS.NEW_LINE || charCode === CHARS.CARRIAGE_RETURN) {
-          sawNewLine = true;
+        break;
+      case 101: // 'e'
+        kwOffset = this._matchKeywordBefore(str, slashIndex, offset, "else");
+        if (kwOffset === -1) {
+          kwOffset = this._matchKeywordBefore(str, slashIndex, offset, "case");
         }
-        offset++;
-        charCode = this._getCharCodeBefore(str, slashIndex, offset);
-      }
-      if (
-        charCode === PERIOD_CHAR_CODE
-        && (!sawNewLine
-          || (this._length + slashIndex - 1 - offset > this._lineCommentEndPos
-            && !this._isTrailingDecimalPoint(str, slashIndex, offset)))
-      ) {
-        return PendingSlash.NonRegex;
-      }
-      return word === "return" ? PendingSlash.Regex : PendingSlash.RegexExceptGreaterThan;
+        if (kwOffset === -1) {
+          kwOffset = this._matchKeywordBefore(str, slashIndex, offset, "delete");
+        }
+        break;
+      case 102: // 'f'
+        kwOffset = this._matchKeywordBefore(str, slashIndex, offset, "typeof");
+        if (kwOffset === -1) {
+          kwOffset = this._matchKeywordBefore(str, slashIndex, offset, "of");
+        }
+        if (kwOffset === -1) {
+          kwOffset = this._matchKeywordBefore(str, slashIndex, offset, "instanceof");
+        }
+        break;
+      case 110: // 'n'
+        kwOffset = this._matchKeywordBefore(str, slashIndex, offset, "return");
+        if (kwOffset !== -1) {
+          isReturn = true;
+        } else {
+          kwOffset = this._matchKeywordBefore(str, slashIndex, offset, "in");
+        }
+        break;
+      case 111: // 'o'
+        kwOffset = this._matchKeywordBefore(str, slashIndex, offset, "do");
+        break;
+      case 116: // 't'
+        kwOffset = this._matchKeywordBefore(str, slashIndex, offset, "await");
+        if (kwOffset === -1) {
+          kwOffset = this._matchKeywordBefore(str, slashIndex, offset, "default");
+        }
+        break;
+      case 119: // 'w'
+        kwOffset = this._matchKeywordBefore(str, slashIndex, offset, "new");
+        if (kwOffset === -1) {
+          kwOffset = this._matchKeywordBefore(str, slashIndex, offset, "throw");
+        }
+        break;
+      default:
+        return STATE_PENDING_SLASH_NON_REGEX;
     }
-    return PendingSlash.NonRegex;
+
+    if (kwOffset === -1) {
+      return STATE_PENDING_SLASH_NON_REGEX;
+    }
+
+    offset = kwOffset;
+    let charCode = this._getCharCodeBefore(str, slashIndex, offset);
+    if (charCode === HASH_CHAR_CODE) {
+      return STATE_PENDING_SLASH_NON_REGEX;
+    }
+    if (charCode === CHARS.CLOSE_BRACE && this._isUnicodeEscapeEnd(str, slashIndex, offset)) {
+      return STATE_PENDING_SLASH_NON_REGEX;
+    }
+    let sawNewLine = false;
+    while (
+      charCode === CHARS.SPACE || charCode === CHARS.TAB
+      || charCode === CHARS.NEW_LINE || charCode === CHARS.CARRIAGE_RETURN
+    ) {
+      if (charCode === CHARS.NEW_LINE || charCode === CHARS.CARRIAGE_RETURN) {
+        sawNewLine = true;
+      }
+      offset++;
+      charCode = this._getCharCodeBefore(str, slashIndex, offset);
+    }
+    if (
+      charCode === PERIOD_CHAR_CODE
+      && (!sawNewLine
+        || (this._length + slashIndex - 1 - offset > this._lineCommentEndPos
+          && !this._isTrailingDecimalPoint(str, slashIndex, offset)))
+    ) {
+      return STATE_PENDING_SLASH_NON_REGEX;
+    }
+    return isReturn ? STATE_PENDING_SLASH_REGEX : STATE_PENDING_SLASH_REGEX_EXCEPT_GT;
+  }
+
+  /** @internal */
+  private _matchKeywordBefore(str: string, slashIndex: number, endOffset: number, keyword: string) {
+    const kLen = keyword.length;
+    const beforeOffset = endOffset + kLen;
+    if (beforeOffset <= slashIndex) {
+      const startIdx = slashIndex - beforeOffset;
+      for (let j = kLen - 2; j >= 0; j--) {
+        if (str.charCodeAt(startIdx + j) !== keyword.charCodeAt(j)) {
+          return -1;
+        }
+      }
+      const beforeChar = startIdx > 0 ? str.charCodeAt(startIdx - 1) : this._getLastCharCodeWithOffset(0);
+      if (beforeChar !== undefined && isIdentifierChar(beforeChar)) {
+        return -1;
+      }
+      return beforeOffset;
+    }
+    for (let j = kLen - 2, step = 1; j >= 0; j--, step++) {
+      if (this._getCharCodeBefore(str, slashIndex, endOffset + step) !== keyword.charCodeAt(j)) {
+        return -1;
+      }
+    }
+    const beforeChar = this._getCharCodeBefore(str, slashIndex, beforeOffset);
+    if (beforeChar !== undefined && isIdentifierChar(beforeChar)) {
+      return -1;
+    }
+    return beforeOffset;
   }
 
   /** @internal */
@@ -1505,10 +2161,14 @@ export default class CodeBlockWriter {
   /** @internal - This is private, but exposed for testing. */
   _getLastCharCodeWithOffset(offset: number): number | undefined {
     if (offset === 0) {
-      return this._lastCharCode;
+      return this._lastCharCode === -1 ? undefined : this._lastCharCode;
     }
     if (offset >= this._length || offset < 0) {
       return undefined;
+    }
+
+    if (this._currentText.length > FLATTEN_FLUSH_THRESHOLD) {
+      this._flushCurrentText();
     }
 
     const currentText = this._currentText;
@@ -1540,6 +2200,9 @@ export default class CodeBlockWriter {
       } else {
         return count % 2 === 1;
       }
+    }
+    if (this._currentText.length > FLATTEN_FLUSH_THRESHOLD) {
+      this._flushCurrentText();
     }
     let skip = index < 0 ? -index : 0;
     const currentText = this._currentText;
@@ -1578,37 +2241,61 @@ export default class CodeBlockWriter {
 
   /** @internal */
   private _writeIndentation() {
-    const currentIndentation = this._currentIndentation;
-    if (currentIndentation === 0) {
-      return;
+    const text = this._getCurrentIndentText();
+    if (text.length === 0) {
+      return false;
     }
+    this._currentText += text;
+    this._length += text.length;
+    this._lastCharCode = this._indentCharCode;
+    this._trailingNewLines = 0;
+    this._lineStartIndentLength = text.length;
+    if (this._currentText.length >= MAX_CHUNK_LENGTH) {
+      this._flushCurrentText();
+    }
+    return true;
+  }
 
+  /** @internal */
+  private _getCurrentIndentText() {
+    const indent = this._currentIndentation;
+    if (indent === 0) {
+      return "";
+    }
+    const cache = this._indentationCache;
+    if (cache !== undefined && (indent | 0) === indent && indent < cache.length) {
+      return cache[indent];
+    }
+    return this._computeIndentationText(indent);
+  }
+
+  /** @internal */
+  private _computeIndentationText(currentIndentation: number) {
     const flooredIndentation = Math.floor(currentIndentation);
-    if (flooredIndentation > 0) {
-      this._internalWrite(this._getRepeatedIndentationText(flooredIndentation));
-    }
-
+    let result = flooredIndentation > 0 ? this._getRepeatedIndentationText(flooredIndentation) : "";
     const overflow = currentIndentation - flooredIndentation;
     if (overflow === 0) {
-      return;
+      return result;
     }
 
     if (this._useTabs) {
       if (overflow > 0.5) {
-        this._internalWrite(this._indentationText);
+        result += this._indentationText;
       }
     } else {
       const portion = Math.round(this._indentationText.length * overflow);
       if (portion > 0) {
-        this._internalWrite(this._indentationText.slice(0, portion));
+        result += this._indentationText.slice(0, portion);
       }
     }
+    return result;
   }
 
   /** @internal */
   private _getRepeatedIndentationText(times: number) {
-    if (this._indentationCache != null && Number.isInteger(times) && times >= 0 && times < this._indentationCache.length) {
-      return this._indentationCache[times];
+    const cache = this._indentationCache;
+    if (cache !== undefined && (times | 0) === times && times >= 0 && times < cache.length) {
+      return cache[times];
     }
     return this._indentationText.repeat(times);
   }
@@ -1677,6 +2364,9 @@ export default class CodeBlockWriter {
 
   /** @internal */
   private _recomputeTrailingNewLines() {
+    if (this._currentText.length > FLATTEN_FLUSH_THRESHOLD) {
+      this._flushCurrentText();
+    }
     let foundCount = 0;
     const currentText = this._currentText;
     for (let j = currentText.length - 1; j >= 0; j--) {
@@ -1715,8 +2405,6 @@ export default class CodeBlockWriter {
   }
 
   /** @internal */
-  private static readonly _spacesOrTabsRegEx = /^[ \t]*$/;
-  /** @internal */
   private _getIndentationLevelFromArg(countOrText: string | number) {
     if (typeof countOrText === "number") {
       if (!Number.isFinite(countOrText)) {
@@ -1727,11 +2415,18 @@ export default class CodeBlockWriter {
       }
       return countOrText;
     } else if (typeof countOrText === "string") {
-      if (!CodeBlockWriter._spacesOrTabsRegEx.test(countOrText)) {
-        throw new Error("Provided string must be empty or only contain spaces or tabs.");
+      let spacesCount = 0;
+      let tabsCount = 0;
+      for (let i = 0; i < countOrText.length; i++) {
+        const charCode = countOrText.charCodeAt(i);
+        if (charCode === CHARS.SPACE) {
+          spacesCount++;
+        } else if (charCode === CHARS.TAB) {
+          tabsCount++;
+        } else {
+          throw new Error("Provided string must be empty or only contain spaces or tabs.");
+        }
       }
-
-      const { spacesCount, tabsCount } = getSpacesAndTabsCount(countOrText);
       return tabsCount + spacesCount / this._indentNumberOfSpaces;
     } else {
       throw new Error("Argument provided must be a string or number.");
@@ -1740,12 +2435,12 @@ export default class CodeBlockWriter {
 
   /** @internal */
   private _applyQueuedIndentationForPendingDeferredNewLine() {
-    if (this._newLineOnNextWrite && this._queuedIndentation != null && !this._skipDequeueOnDeferredNewLine) {
+    if (this._newLineOnNextWrite && this._queuedIndentation !== -1 && !this._skipDequeueOnDeferredNewLine) {
       if (!this._queuedOnlyIfNotBlock || this._lastCharCode !== CHARS.OPEN_BRACE) {
         this._currentIndentation = this._queuedIndentation;
       }
-      this._queuedIndentation = undefined;
-      this._queuedOnlyIfNotBlock = undefined;
+      this._queuedIndentation = -1;
+      this._queuedOnlyIfNotBlock = false;
     }
   }
 
@@ -1770,8 +2465,8 @@ export default class CodeBlockWriter {
 
 interface IndentationLevelState {
   current: number;
-  queued: number | undefined;
-  queuedOnlyIfNotBlock: true | undefined;
+  queued: number;
+  queuedOnlyIfNotBlock: boolean;
   skipDequeueOnDeferredNewLine: boolean;
 }
 
@@ -1784,53 +2479,74 @@ const PERIOD_CHAR_CODE = ".".charCodeAt(0);
 const HASH_CHAR_CODE = "#".charCodeAt(0);
 const UNDERSCORE_CHAR_CODE = "_".charCodeAt(0);
 const LOWERCASE_U_CHAR_CODE = "u".charCodeAt(0);
-const MAX_REGEX_PRECEDING_KEYWORD_LENGTH = 10;
 
-const REGEX_PRECEDING_CHARS = new Set<number>([
-  EQUALS_CHAR_CODE,
-  "(".charCodeAt(0),
-  CHARS.OPEN_BRACKET,
-  CHARS.OPEN_BRACE,
-  ",".charCodeAt(0),
-  ";".charCodeAt(0),
-  ":".charCodeAt(0),
-  "?".charCodeAt(0),
-  "&".charCodeAt(0),
-  "|".charCodeAt(0),
-  "^".charCodeAt(0),
-  "~".charCodeAt(0),
-  CHARS.ASTERISK,
-  "%".charCodeAt(0),
-]);
+const IS_REGEX_PRECEDING_CHAR = new Uint8Array(128);
+for (const ch of "([{,;:?&|^~*%=") {
+  IS_REGEX_PRECEDING_CHAR[ch.charCodeAt(0)] = 1;
+}
 
-const REGEX_PRECEDING_KEYWORDS = new Set<string>([
-  "return",
-  "default",
-  "case",
-  "throw",
-  "in",
-  "of",
-  "instanceof",
-  "typeof",
-  "void",
-  "delete",
-  "new",
-  "yield",
-  "await",
-  "do",
-  "else",
-]);
+const IS_ASCII_IDENT_CHAR = new Uint8Array(128);
+for (let c = 97; c <= 122; c++) {
+  IS_ASCII_IDENT_CHAR[c] = 1;
+}
+for (let c = 65; c <= 90; c++) {
+  IS_ASCII_IDENT_CHAR[c] = 1;
+}
+for (let c = 48; c <= 57; c++) {
+  IS_ASCII_IDENT_CHAR[c] = 1;
+}
+IS_ASCII_IDENT_CHAR[95] = 1;
+IS_ASCII_IDENT_CHAR[36] = 1;
 
 // include UTF-16 surrogates because charCodeAt checks single code units rather than decoded code points
 const NON_ASCII_IDENTIFIER_CHAR_REGEX = /[\p{ID_Continue}\u200C\u200D\uD800-\uDFFF]/u;
 
+function findTopLevelOrNewLine(str: string) {
+  const len = str.length;
+  if (len >= RE_SCAN_MIN_LENGTH) {
+    TOP_LEVEL_OR_NL_RE_G.lastIndex = 0;
+    return TOP_LEVEL_OR_NL_RE_G.test(str) ? TOP_LEVEL_OR_NL_RE_G.lastIndex - 1 : -1;
+  }
+  for (let i = 0; i < len; i++) {
+    const c = str.charCodeAt(i);
+    if (c <= CHARS.BACK_TICK && IS_TOP_LEVEL_OR_NL[c] !== 0) {
+      return i;
+    }
+  }
+  return -1;
+}
+
+function wasLastBlock(writer: CodeBlockWriter, charCodeBeforeNewLine: number): boolean {
+  if (charCodeBeforeNewLine === CHARS.OPEN_BRACE) {
+    return true;
+  }
+  if (charCodeBeforeNewLine !== CHARS.CARRIAGE_RETURN) {
+    return false;
+  }
+  let foundNewLine = false;
+  return writer.iterateLastCharCodes(charCode => {
+    switch (charCode) {
+      case CHARS.NEW_LINE:
+        if (foundNewLine) {
+          return false;
+        } else {
+          foundNewLine = true;
+        }
+        break;
+      case CHARS.CARRIAGE_RETURN:
+        return undefined;
+      case CHARS.OPEN_BRACE:
+        return true;
+      default:
+        return false;
+    }
+  }) === true;
+}
+
 function isIdentifierChar(charCode: number) {
-  return (charCode >= 97 && charCode <= 122)
-    || (charCode >= 65 && charCode <= 90)
-    || (charCode >= 48 && charCode <= 57)
-    || charCode === 95
-    || charCode === 36
-    || (charCode > 127 && NON_ASCII_IDENTIFIER_CHAR_REGEX.test(String.fromCharCode(charCode)));
+  return charCode < 128
+    ? IS_ASCII_IDENT_CHAR[charCode] !== 0
+    : NON_ASCII_IDENTIFIER_CHAR_REGEX.test(String.fromCharCode(charCode));
 }
 
 function isDigit(charCode: number) {
@@ -1856,11 +2572,8 @@ function getSharedIndentCache(useTabs: boolean, numberSpaces: number) {
   if (useTabs) {
     return TAB_INDENT_CACHE;
   }
-  if (numberSpaces === 4) {
-    return SPACE_4_INDENT_CACHE;
-  }
-  if (numberSpaces === 2) {
-    return SPACE_2_INDENT_CACHE;
+  if (numberSpaces <= MAX_CACHED_SPACE_INDENT_WIDTH) {
+    return SPACE_INDENT_CACHES[numberSpaces] ??= createIndentCache(" ".repeat(numberSpaces));
   }
   return undefined;
 }
@@ -1870,20 +2583,4 @@ function getIndentationText(useTabs: boolean, numberSpaces: number) {
     return "\t";
   }
   return " ".repeat(numberSpaces);
-}
-
-function getSpacesAndTabsCount(str: string) {
-  let spacesCount = 0;
-  let tabsCount = 0;
-
-  for (let i = 0; i < str.length; i++) {
-    const charCode = str.charCodeAt(i);
-    if (charCode === CHARS.SPACE) {
-      spacesCount++;
-    } else if (charCode === CHARS.TAB) {
-      tabsCount++;
-    }
-  }
-
-  return { spacesCount, tabsCount };
 }
