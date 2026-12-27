@@ -957,22 +957,29 @@ test`;
 
   describe("#unsafeInsert()", () => {
     it("should throw if providing a negative number", () => {
-      const writer = new CodeBlockWriter();
+      const writer = getWriter();
       expect(() => writer.unsafeInsert(-1, "t"))
         .to.throw("Provided position of '-1' was less than zero.");
     });
 
     it("should throw if providing a number greater than the length", () => {
-      const writer = new CodeBlockWriter();
+      const writer = getWriter();
       expect(() => writer.unsafeInsert(1, "t"))
         .to.throw("Provided position of '1' was greater than the text length of '0'.");
     });
 
     it("should throw if providing NaN", () => {
-      const writer = new CodeBlockWriter();
+      const writer = getWriter();
       writer.write("ab");
       expect(() => writer.unsafeInsert(NaN, "t"))
         .to.throw("Provided position cannot be NaN.");
+    });
+
+    it("should throw if providing a non-integer", () => {
+      const writer = getWriter();
+      writer.write("ab");
+      expect(() => writer.unsafeInsert(0.5, "t"))
+        .to.throw("Provided position of '0.5' was not an integer.");
     });
 
     it("should support inserting an empty string without mutating the writer", () => {
@@ -988,9 +995,11 @@ test`;
         writer.block(() => writer.write("a"));
         writer.unsafeInsert(writer.getLength(), "");
       });
-      const writer = new CodeBlockWriter();
+      const writer = getWriter();
+      writer.write("ab");
       expect(() => writer.unsafeInsert(-1, "")).to.throw("Provided position of '-1' was less than zero.");
       expect(() => writer.unsafeInsert(NaN, "")).to.throw("Provided position cannot be NaN.");
+      expect(() => writer.unsafeInsert(0.5, "")).to.throw("Provided position of '0.5' was not an integer.");
     });
 
     it("should support inserting at the beginning", () => {
@@ -1186,7 +1195,7 @@ describe("#setIndentationLevel", () => {
     doPortionTest(0.5, "  ");
   });
 
-  it("should indent a third of an indent when using spaces and specifying a third", () => {
+  it("should indent three quarters of an indent when using spaces and specifying three quarters", () => {
     doPortionTest(0.75, "   ");
   });
 
@@ -2007,6 +2016,35 @@ describe("#isInString", () => {
     expect(new CodeBlockWriter().write("const el = <Comp a={1} />; const s = 'hi").isInString()).to.equal(true);
     expect(new CodeBlockWriter().write("const el = <Comp\n  a={1}\n/> || 'hi").isInString()).to.equal(true);
     expect(new CodeBlockWriter().write("const el = <Fade in /> || 'hi").isInString()).to.equal(true);
+    expect(new CodeBlockWriter().write("const el = <track default /> || 'hi").isInString()).to.equal(true);
+    expect(new CodeBlockWriter().write("const el = <track default /").write("> || 'hi").isInString()).to.equal(true);
+    expect(new CodeBlockWriter().write("const x = obj.\n  return / 2 + 'px").isInString()).to.equal(true);
+    expect(new CodeBlockWriter().write("const x = obj.\r\n  return / 2 + 'px").isInString()).to.equal(true);
+    expect(new CodeBlockWriter().write("const x = obj?.\n  default / 2 + 'px").isInString()).to.equal(true);
+    expect(new CodeBlockWriter().write("const x = 1.0.\n  return / 2 + 'px").isInString()).to.equal(true);
+    expect(new CodeBlockWriter().write("const x = obj1.\n  return / 2 + 'px").isInString()).to.equal(true);
+    expect(new CodeBlockWriter().write("const x = _1.return / 2 + 'px").isInString()).to.equal(true);
+    expect(new CodeBlockWriter().write("const x = _1.\n  return / 2 + 'px").isInString()).to.equal(true);
+    expect(new CodeBlockWriter().write("const x = 1e+2.return / 2 + 'px").isInString()).to.equal(true);
+    expect(new CodeBlockWriter().write("const x = 1.\nreturn /'a/;").isInString()).to.equal(false);
+    expect(new CodeBlockWriter().write("const x = 1_000.\nreturn /'a/;").isInString()).to.equal(false);
+    expect(new CodeBlockWriter().writeLine("// Match quotes.").write("return /'a/;").isInString()).to.equal(false);
+    expect(new CodeBlockWriter().writeLine("// Match quotes.").blankLine().write("return /* c */ /'a/;").isInString()).to.equal(false);
+    expect(new CodeBlockWriter().writeLine("// See issue #").write("return /'a/;").isInString()).to.equal(false);
+    const commentDotBeforeRegex = new CodeBlockWriter();
+    commentDotBeforeRegex.block(() => {
+      commentDotBeforeRegex.writeLine("// Match backticks.");
+      commentDotBeforeRegex.writeLine("return /`/;");
+      commentDotBeforeRegex.writeLine("const x = 1;");
+    });
+    expect(commentDotBeforeRegex.isInString()).to.equal(false);
+    expect(commentDotBeforeRegex.toString()).to.equal("{\n    // Match backticks.\n    return /`/;\n    const x = 1;\n}");
+
+    expect(new CodeBlockWriter().write("const x = a\\u{61}in / 2 + 'px").isInString()).to.equal(true);
+    expect(new CodeBlockWriter().write("\\u{6A}in / 2 + 'px").isInString()).to.equal(true);
+    expect(new CodeBlockWriter().write("const x = a\\u{6").write("1}in / 2 + 'px").isInString()).to.equal(true);
+    expect(new CodeBlockWriter().write("if (x) { a }else /'a/;").isInString()).to.equal(false);
+    expect(new CodeBlockWriter().write("{a}else /'a/;").isInString()).to.equal(false);
     const jsxInTemplate = new CodeBlockWriter();
     jsxInTemplate.write("`${<Comp\n  a={1}\n/>}");
     expect(jsxInTemplate.isInString()).to.equal(true);
@@ -2112,6 +2150,34 @@ describe("#isInString", () => {
     expect(new CodeBlockWriter({ newLine: "\r\n" }).write(`"a\\\\\r\nb`).isInString()).to.equal(false);
     expect(new CodeBlockWriter({ newLine: "\r\n" }).write(`"a\\\\\\\r\nb`).isInString()).to.equal(true);
     expect(new CodeBlockWriter().write(`"\\`).write(`\\`).newLine().isInString()).to.equal(false);
+
+    // split CRLF line continuations
+    const splitCrlfEscaped = new CodeBlockWriter();
+    splitCrlfEscaped.write(`"a\\\r`).write(`\nb"`);
+    expect(splitCrlfEscaped.isInString()).to.equal(false);
+
+    const splitCrlfBlock = new CodeBlockWriter();
+    splitCrlfBlock.block(() => {
+      splitCrlfBlock.write(`"a\\\r`).write(`\nb"`);
+    });
+    expect(splitCrlfBlock.toString()).to.equal(`{\n    "a\\\r\nb"\n}`);
+    expect(splitCrlfBlock.isInString()).to.equal(false);
+
+    const splitCrlfDoubleBackslash = new CodeBlockWriter();
+    splitCrlfDoubleBackslash.write(`"a\\\\\r`).write(`\nb`);
+    expect(splitCrlfDoubleBackslash.isInString()).to.equal(false);
+
+    const splitCrlfTripleBackslash = new CodeBlockWriter();
+    splitCrlfTripleBackslash.write(`"a\\\\\\\r`).write(`\nb`);
+    expect(splitCrlfTripleBackslash.isInString()).to.equal(true);
+
+    const splitCrlfSingleQuote = new CodeBlockWriter();
+    splitCrlfSingleQuote.write(`'a\\\r`).write(`\nb'`);
+    expect(splitCrlfSingleQuote.isInString()).to.equal(false);
+
+    const splitCrlfAcrossChunk = new CodeBlockWriter();
+    splitCrlfAcrossChunk.write(`"` + "a".repeat(4094) + `\\`).write(`\r`).write(`\nb"`);
+    expect(splitCrlfAcrossChunk.isInString()).to.equal(false);
   });
 
   it("should handle escaped slashes and backslashes in regex", () => {
@@ -2764,5 +2830,60 @@ describe("chunk boundaries and optimization edge cases", () => {
     const emptyWriteLine = new CodeBlockWriter();
     emptyWriteLine.setIndentationLevel(1).writeLine("");
     expect(emptyWriteLine.toString()).to.equal("    \n");
+
+    const commentWithTrailingCr = new CodeBlockWriter();
+    commentWithTrailingCr.block(() => {
+      commentWithTrailingCr.write("// comment\r");
+      commentWithTrailingCr.writeLine("const s = `a");
+      commentWithTrailingCr.writeLine("b`;");
+      commentWithTrailingCr.writeLine("const x = 1;");
+    });
+    expect(commentWithTrailingCr.isInString()).to.equal(false);
+    expect(commentWithTrailingCr.toString()).to.equal("{\n    // comment\r\n    const s = `a\nb`;\n    const x = 1;\n}");
+
+    const splitStandaloneCr = new CodeBlockWriter();
+    splitStandaloneCr.setIndentationLevel(1).write("a\r").write("b");
+    expect(splitStandaloneCr.toString()).to.equal("    a\rb");
+
+    const spaceAfterCr = new CodeBlockWriter();
+    spaceAfterCr.setIndentationLevel(1).write("a\r").space();
+    expect(spaceAfterCr.toString()).to.equal("    a\r ");
+
+    const quoteAfterCr = new CodeBlockWriter();
+    quoteAfterCr.setIndentationLevel(1).write("a\r").quote("b");
+    expect(quoteAfterCr.toString()).to.equal("    a\r\"b\"");
+
+    const blankLineAfterCr = new CodeBlockWriter();
+    blankLineAfterCr.write("a\r").blankLine();
+    expect(blankLineAfterCr.toString()).to.equal("a\r\n\n");
+    expect(blankLineAfterCr.isLastBlankLine()).to.equal(true);
+
+    const firstLineAfterCr = new CodeBlockWriter();
+    firstLineAfterCr.write("a");
+    expect(firstLineAfterCr.isAtStartOfFirstLineOfBlock()).to.equal(false);
+    firstLineAfterCr.write("\r");
+    expect(firstLineAfterCr.isAtStartOfFirstLineOfBlock()).to.equal(false);
+    expect(firstLineAfterCr.isLastNewLine()).to.equal(false);
+  });
+
+  it("should validate constructor indentNumberOfSpaces and space/tab/indent counts", () => {
+    expect(new CodeBlockWriter({ indentNumberOfSpaces: 0 }).getOptions().indentNumberOfSpaces).to.equal(4);
+    expect(() => new CodeBlockWriter({ useTabs: true, indentNumberOfSpaces: -2 })).to.throw();
+    expect(() => new CodeBlockWriter({ indentNumberOfSpaces: 2.5 })).to.throw();
+    expect(() => new CodeBlockWriter({ indentNumberOfSpaces: NaN })).to.throw();
+    expect(() => new CodeBlockWriter({ indentNumberOfSpaces: Infinity })).to.throw();
+    expect(() => new CodeBlockWriter({ indentNumberOfSpaces: -Infinity })).to.throw();
+
+    const writer = new CodeBlockWriter();
+    expect(() => writer.space(-0.5)).to.throw(RangeError);
+    expect(() => writer.space(NaN)).to.throw(RangeError);
+    expect(() => writer.space(Infinity)).to.throw(RangeError);
+    expect(() => writer.tab(-0.5)).to.throw(RangeError);
+    expect(() => writer.tab(NaN)).to.throw(RangeError);
+    expect(() => writer.tab(Infinity)).to.throw(RangeError);
+    expect(() => writer.indent(-0.5)).to.throw(RangeError);
+    expect(() => writer.indent(NaN)).to.throw(RangeError);
+    expect(() => writer.indent(Infinity)).to.throw(RangeError);
+    expect(writer.toString()).to.equal("");
   });
 });
