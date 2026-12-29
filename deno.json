@@ -3,11 +3,18 @@
   "version": "0.0.0",
   "exports": "./mod.ts",
   "tasks": {
-    "build:npm": "deno run -A ./scripts/build_npm.ts"
+    "build:npm": "deno run -A ./scripts/build_npm.ts",
+    "generate": "deno run -A gagen"
   },
   "exclude": [
-    "npm"
+    "npm",
+    ".github/workflows/*.generated.yml"
   ],
+  "publish": {
+    "exclude": [
+      ".github"
+    ]
+  },
   "imports": {
     "@deno/dnt": "jsr:@deno/dnt@^0.44.0",
     "gagen": "npm:gagen@^0.10.0"
